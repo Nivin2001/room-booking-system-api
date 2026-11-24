@@ -7,6 +7,7 @@ use App\Enums\RefundOperationEvidence;
 use App\Enums\RefundOperationSource;
 use App\Enums\RefundOperationStatus;
 use App\Models\Payment;
+use App\Models\Booking;
 use App\Models\RefundOperation;
 use App\Models\User;
 use Illuminate\Database\QueryException;
@@ -69,8 +70,13 @@ class RefundOperationService
 
         try {
             return DB::transaction(function () use ($paymentId, $source, $requester, $idempotencyKey, $activeKey) {
-                // Payment is the serialization point for every refund attempt on this payment.
+                // Shared order: Space -> Booking -> Payment -> RefundOperation.
+                $paymentSnapshot = Payment::query()->findOrFail($paymentId);
+                [, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($paymentSnapshot->booking_id);
                 $lockedPayment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
+                if ((int) $lockedPayment->booking_id !== (int) $booking->id) {
+                    throw new \DomainException('The payment booking relationship changed while reserving a refund.');
+                }
 
                 $existingRequest = RefundOperation::query()
                     ->where('idempotency_key', $idempotencyKey)
@@ -125,6 +131,7 @@ class RefundOperationService
                     'active_key' => $activeKey,
                     'attempt_count' => 0,
                     'requested_at' => now(),
+                    'recovery_eligible_at' => now(),
                 ]);
             }, 3);
         } catch (QueryException $exception) {
@@ -134,6 +141,29 @@ class RefundOperationService
 
             return $this->resolveUniqueConflict($paymentId, $source, $requester, $idempotencyKey, $activeKey, $exception);
         }
+    }
+
+    /** Atomically claim a newly created, provably unsubmitted refund operation. */
+    public function beginSubmission(int $operationId): ?RefundOperation
+    {
+        return DB::transaction(function () use ($operationId): ?RefundOperation {
+            $operation = RefundOperation::query()->lockForUpdate()->findOrFail($operationId);
+
+            if ($operation->recovery_eligible_at === null
+                || $operation->submission_started_at !== null
+                || $operation->status !== RefundOperationStatus::Requested) {
+                return null;
+            }
+
+            $operation->update([
+                'status' => RefundOperationStatus::Processing,
+                'submission_started_at' => now(),
+                'attempt_count' => $operation->attempt_count + 1,
+                'last_error' => null,
+            ]);
+
+            return $operation->fresh();
+        }, 3);
     }
 
     /**
@@ -150,7 +180,9 @@ class RefundOperationService
     ): RefundOperation
     {
         return DB::transaction(function () use ($operation, $newStatus, $evidence, $stripeRefundId, $lastError, $providerChecked) {
-            // Keep the lock order identical to reserve(): payment, then operation.
+            // Shared order: Space -> Booking -> Payment -> RefundOperation.
+            $paymentSnapshot = Payment::query()->findOrFail($operation->payment_id);
+            app(BookingLockService::class)->lockSpaceAndBooking($paymentSnapshot->booking_id);
             $payment = Payment::query()->lockForUpdate()->findOrFail($operation->payment_id);
             $lockedOperation = RefundOperation::query()
                 ->where('payment_id', $payment->id)

@@ -9,9 +9,11 @@ use App\Models\Booking;
 use App\Models\CheckoutAttempt;
 use App\Models\Payment;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Stripe\Checkout\Session;
+use Stripe\Exception\ApiConnectionException;
 use Stripe\Stripe;
 use Throwable;
 
@@ -93,6 +95,106 @@ class StripeCheckoutService
             && ($booking->expires_at === null || $booking->expires_at->isFuture());
     }
 
+    /** Reconcile the active attempt only. This method never creates a Checkout Session. */
+    public function reconcileCheckoutAttempt(Booking $booking): array
+    {
+        $snapshot = DB::transaction(function () use ($booking) {
+            [, $lockedBooking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($booking->id);
+            $payment = Payment::query()->where('booking_id', $lockedBooking->id)->lockForUpdate()->first();
+
+            if (! $payment || $payment->provider !== 'stripe') {
+                return ['state' => 'unavailable', 'payment_id' => $payment?->id];
+            }
+
+            if ($payment->status === PaymentStatus::Paid) {
+                return ['state' => 'completed', 'payment_id' => $payment->id];
+            }
+
+            if (in_array($payment->status, [PaymentStatus::Refunded, PaymentStatus::PartiallyRefunded, PaymentStatus::Disputed], true)) {
+                return ['state' => 'ineligible', 'payment_id' => $payment->id];
+            }
+
+            $attempt = CheckoutAttempt::query()
+                ->where('payment_id', $payment->id)
+                ->whereNotNull('active_key')
+                ->latest('id')
+                ->lockForUpdate()
+                ->first();
+
+            if (! $attempt || ! in_array($attempt->status, [CheckoutAttemptStatus::Unknown, CheckoutAttemptStatus::Creating, CheckoutAttemptStatus::Open, CheckoutAttemptStatus::Complete], true)) {
+                return ['state' => 'unavailable', 'payment_id' => $payment->id];
+            }
+
+            if ($this->amountInMinorUnits($payment->getRawOriginal('amount')) !== $this->amountInMinorUnits($lockedBooking->getRawOriginal('total_amount'))
+                || strtolower((string) $payment->currency) !== strtolower((string) $lockedBooking->currency)
+                || $this->amountInMinorUnits($attempt->getRawOriginal('amount')) !== $this->amountInMinorUnits($payment->getRawOriginal('amount'))
+                || strtolower((string) $attempt->currency) !== strtolower((string) $payment->currency)) {
+                return ['state' => 'unresolved', 'payment_id' => $payment->id, 'attempt_id' => $attempt->id, 'error' => 'payment_data_mismatch'];
+            }
+
+            return ['state' => 'checking', 'payment_id' => $payment->id, 'attempt_id' => $attempt->id, 'has_session_id' => (bool) $attempt->stripe_session_id];
+        }, 3);
+
+        if (in_array($snapshot['state'], ['unavailable', 'completed', 'ineligible', 'unresolved'], true)) {
+            return $snapshot;
+        }
+
+        $payment = Payment::query()->findOrFail($snapshot['payment_id']);
+        $attempt = CheckoutAttempt::query()->findOrFail($snapshot['attempt_id']);
+
+        try {
+            if ($snapshot['has_session_id']) {
+                $session = $this->retrieveSession((string) $attempt->stripe_session_id);
+            } else {
+                $matches = $this->findSessionsByAttempt($attempt);
+                if ($matches['ambiguous']) {
+                    $this->markUnknown($attempt, null, 'multiple_sessions_for_attempt');
+                    return ['state' => 'unresolved'];
+                }
+                if (! $matches['session']) {
+                    // A list result with no match is not proof that Stripe did not create a session.
+                    $this->markUnknown($attempt, null, 'session_search_empty_unresolved');
+                    return ['state' => 'unresolved'];
+                }
+                $session = $matches['session'];
+            }
+        } catch (Throwable $exception) {
+            $this->markUnknown($attempt, $exception);
+            return ['state' => 'unresolved'];
+        }
+
+        $attempt = $this->saveSessionSnapshot($attempt, $payment, $session);
+        $bookingNow = Booking::query()->with('payment')->findOrFail($booking->id);
+        $bookingEligible = $this->isBookingEligibleForCheckout($bookingNow)
+            && $bookingNow->payment?->status !== PaymentStatus::Paid;
+
+        if (in_array($attempt->status, [CheckoutAttemptStatus::Succeeded], true)
+            || $bookingNow->payment?->status === PaymentStatus::Paid) {
+            return ['state' => 'completed'];
+        }
+
+        if ($attempt->status === CheckoutAttemptStatus::Open && $bookingEligible) {
+            $url = $this->usableUrl($attempt, $session);
+            if ($url !== null) {
+                return ['state' => 'checkout_ready', 'url' => $url];
+            }
+        }
+
+        if ($attempt->status === CheckoutAttemptStatus::Expired) {
+            return ['state' => $bookingEligible ? 'expired' : 'booking_expired'];
+        }
+
+        if (! $bookingEligible) {
+            return ['state' => 'booking_expired'];
+        }
+
+        if ($attempt->status === CheckoutAttemptStatus::Complete) {
+            return ['state' => 'pending'];
+        }
+
+        return ['state' => 'unresolved'];
+    }
+
     public function createCheckoutSession(
         Booking $booking,
         string $requestKey,
@@ -106,8 +208,8 @@ class StripeCheckoutService
 
         $requestKeyHash = hash('sha256', $requestKey);
         $plan = DB::transaction(function () use ($booking, $requestKeyHash) {
-            // All checkout code locks Booking, Payment, then CheckoutAttempt.
-            $lockedBooking = Booking::query()->lockForUpdate()->findOrFail($booking->id);
+            // Shared order: Space -> Booking -> Payment -> CheckoutAttempt.
+            [, $lockedBooking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($booking->id);
             if (! $this->isBookingEligibleForCheckout($lockedBooking)) {
                 throw new \DomainException('Booking is not eligible for payment.');
             }
@@ -260,6 +362,10 @@ class StripeCheckoutService
             }
 
             $attempt = $this->saveSessionSnapshot($attempt, $payment, $session, $requestKeyHash);
+            $bookingAfterProviderCall = Booking::query()->findOrFail($booking->id);
+            if (! $this->isBookingEligibleForCheckout($bookingAfterProviderCall)) {
+                return $this->result($payment->fresh(), $attempt, null);
+            }
             if ($attempt->status === CheckoutAttemptStatus::Expired
                 && ! in_array($requestKeyHash, $attempt->request_key_hashes ?? [], true)) {
                 return $this->createCheckoutSession($booking, $requestKey, $successUrl, $cancelUrl);
@@ -286,6 +392,10 @@ class StripeCheckoutService
             }
 
             $attempt = $this->saveSessionSnapshot($attempt, $payment, $matches['session'], $requestKeyHash);
+            $bookingAfterProviderCall = Booking::query()->findOrFail($booking->id);
+            if (! $this->isBookingEligibleForCheckout($bookingAfterProviderCall)) {
+                return $this->result($payment->fresh(), $attempt, null);
+            }
             return $this->result($payment->fresh(), $attempt, $this->usableUrl($attempt, $matches['session']));
         }
 
@@ -309,6 +419,11 @@ class StripeCheckoutService
                 // The attempt and Stripe key were committed before the API call.
                 // A later retry must use that same key; metadata lets a webhook recover it.
                 $attempt = $this->markUnknown($attempt, $exception, 'local_persist_failed');
+                return $this->result($payment->fresh(), $attempt, null);
+            }
+
+            $bookingAfterProviderCall = Booking::query()->findOrFail($booking->id);
+            if (! $this->isBookingEligibleForCheckout($bookingAfterProviderCall)) {
                 return $this->result($payment->fresh(), $attempt, null);
             }
 
@@ -418,7 +533,10 @@ class StripeCheckoutService
         if ($attempt->stripe_session_id) {
             return 'retrieve';
         }
-        if (in_array($attempt->status, [CheckoutAttemptStatus::Creating, CheckoutAttemptStatus::Unknown], true)) {
+        if ($attempt->status === CheckoutAttemptStatus::Unknown) {
+            return 'reconcile';
+        }
+        if ($attempt->status === CheckoutAttemptStatus::Creating) {
             if ($attempt->created_at?->gte(now()->subHours(self::IDEMPOTENCY_RETRY_WINDOW_HOURS))) {
                 return 'retry_create';
             }
@@ -473,7 +591,7 @@ class StripeCheckoutService
         };
 
         return DB::transaction(function () use ($attempt, $payment, $session, $sessionId, $sessionStatus, $paymentStatus, $paymentIntent, $newStatus, $requestKeyHash) {
-            $booking = Booking::query()->lockForUpdate()->findOrFail($payment->booking_id);
+            [, $booking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($payment->booking_id);
             $lockedPayment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
             $lockedAttempt = CheckoutAttempt::query()->lockForUpdate()->findOrFail($attempt->id);
 
@@ -533,9 +651,8 @@ class StripeCheckoutService
         ?string $requestKeyHash = null,
     ): CheckoutAttempt {
         return DB::transaction(function () use ($attempt, $exception, $errorCode, $requestKeyHash) {
-            Booking::query()->lockForUpdate()->findOrFail(
-                Payment::query()->whereKey($attempt->payment_id)->value('booking_id')
-            );
+            $paymentSnapshot = Payment::query()->findOrFail($attempt->payment_id);
+            [, $booking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($paymentSnapshot->booking_id);
             $payment = Payment::query()->lockForUpdate()->findOrFail($attempt->payment_id);
             $locked = CheckoutAttempt::query()->lockForUpdate()->findOrFail($attempt->id);
             if (in_array($locked->status, [
@@ -570,6 +687,10 @@ class StripeCheckoutService
 
     private function recordCreateFailure(CheckoutAttempt $attempt, Payment $payment, Throwable $exception): CheckoutAttempt
     {
+        if ($exception instanceof ApiConnectionException) {
+            $this->logConnectionFailure($attempt, $payment, $exception);
+        }
+
         $httpStatus = method_exists($exception, 'getHttpStatus') ? $exception->getHttpStatus() : null;
         $definitive = is_int($httpStatus) && $httpStatus >= 400 && $httpStatus < 500
             && ! in_array($httpStatus, [409, 429], true);
@@ -579,7 +700,7 @@ class StripeCheckoutService
         }
 
         return DB::transaction(function () use ($attempt, $payment, $exception) {
-            Booking::query()->lockForUpdate()->findOrFail($payment->booking_id);
+            [, $booking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($payment->booking_id);
             $lockedPayment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
             $lockedAttempt = CheckoutAttempt::query()->lockForUpdate()->findOrFail($attempt->id);
             if (in_array($lockedAttempt->status, [
@@ -603,6 +724,38 @@ class StripeCheckoutService
 
             return $lockedAttempt->fresh();
         }, 3);
+    }
+
+    private function logConnectionFailure(
+        CheckoutAttempt $attempt,
+        Payment $payment,
+        ApiConnectionException $exception,
+    ): void {
+        $message = $exception->getMessage();
+        $curlErrno = preg_match('/Network error \\[errno (\d+)\\]:/', $message, $matches) === 1
+            ? (int) $matches[1]
+            : null;
+
+        $curlCategory = match ($curlErrno) {
+            5 => 'proxy_resolution_failed',
+            6 => 'host_resolution_failed',
+            7 => 'connection_failed',
+            28 => 'timeout',
+            35 => 'tls_handshake_failed',
+            51, 58, 60, 77 => 'certificate_verification_failed',
+            55 => 'send_failed',
+            56 => 'receive_failed',
+            default => 'transport_error',
+        };
+
+        Log::warning('Stripe Checkout connection failed.', [
+            'booking_id' => $payment->booking_id,
+            'payment_id' => $payment->id,
+            'checkout_attempt_id' => $attempt->id,
+            'exception' => class_basename($exception),
+            'curl_errno' => $curlErrno,
+            'curl_category' => $curlCategory,
+        ]);
     }
 
     private function canTransition(CheckoutAttemptStatus $from, CheckoutAttemptStatus $to): bool

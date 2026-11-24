@@ -19,6 +19,7 @@ class RefundReconciliationService
         private StripeRefundService $stripeRefundService,
         private RefundOperationService $refundOperationService,
         private RefundOutcomeService $refundOutcomeService,
+        private RefundSubmissionService $refundSubmissionService,
     ) {}
 
     public function reconcile(RefundOperation $operation): RefundOperation
@@ -40,6 +41,14 @@ class RefundReconciliationService
             $operation = RefundOperation::query()->with('payment')->findOrFail($operation->getKey());
             if (! $this->isReconcileCandidate($operation->status)) {
                 return $operation;
+            }
+
+            if ($operation->status === RefundOperationStatus::Requested) {
+                if ($operation->recovery_eligible_at !== null && $operation->submission_started_at === null) {
+                    return $this->refundSubmissionService->submit($operation);
+                }
+
+                return $this->recordUnresolved($operation, 'Legacy or previously started refund request requires manual reconciliation; automatic submission is disabled.');
             }
 
             $paymentIntentId = $operation->payment?->payment_intent_id;
@@ -133,6 +142,7 @@ class RefundReconciliationService
     private function isReconcileCandidate(RefundOperationStatus $status): bool
     {
         return in_array($status, [
+            RefundOperationStatus::Requested,
             RefundOperationStatus::Processing,
             RefundOperationStatus::Unknown,
             RefundOperationStatus::Pending,

@@ -7,6 +7,7 @@ use App\Enums\CheckoutAttemptStatus;
 use App\Enums\PaymentStatus;
 use App\Enums\RefundOperationEvidence;
 use App\Enums\RefundOperationStatus;
+use App\Enums\RefundOperationSource;
 use App\Events\PaymentSucceeded;
 use App\Models\Booking;
 use App\Models\CheckoutAttempt;
@@ -16,6 +17,8 @@ use App\Models\RefundOperation;
 use App\Models\WebhookLog;
 use App\Services\BookingStatusService;
 use App\Services\RefundOutcomeService;
+use Carbon\CarbonImmutable;
+use Carbon\CarbonInterface;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -43,11 +46,19 @@ class StripeWebhookService
             return response()->json(['error' => 'Invalid signature'], 400);
         }
 
-        return $this->processEvent($event, json_decode($request->getContent(), true) ?: []);
+        return $this->processEvent(
+            $event,
+            json_decode($request->getContent(), true) ?: [],
+            CarbonImmutable::now('UTC'),
+        );
     }
 
-    public function processEvent(object $event, array $payload = [])
+    public function processEvent(object $event, array $payload = [], ?CarbonInterface $webhookReceivedAt = null)
     {
+        // Direct service callers (including tests) use invocation time. HTTP
+        // requests pass the timestamp captured immediately after signature check.
+        $webhookReceivedAt ??= CarbonImmutable::now('UTC');
+
         try {
             WebhookLog::create([
                 'provider' => 'stripe',
@@ -61,7 +72,7 @@ class StripeWebhookService
         }
 
         try {
-            return DB::transaction(function () use ($event) {
+            return DB::transaction(function () use ($event, $webhookReceivedAt) {
                 $log = WebhookLog::query()->where('event_id', $event->id)->lockForUpdate()->firstOrFail();
 
                 if ($log->processed_at) {
@@ -69,7 +80,7 @@ class StripeWebhookService
                 }
 
                 $response = match ($event->type) {
-                    'checkout.session.completed' => $this->handleCheckoutCompleted($event),
+                    'checkout.session.completed' => $this->handleCheckoutCompleted($event, $webhookReceivedAt),
                     'refund.created', 'refund.updated', 'refund.failed' => $this->handleRefundEvent($event),
                     default => response()->json(['message' => 'Event ignored']),
                 };
@@ -244,7 +255,7 @@ class StripeWebhookService
         ]);
     }
 
-    private function handleCheckoutCompleted(object $event)
+    private function handleCheckoutCompleted(object $event, CarbonInterface $webhookReceivedAt)
     {
         $session = data_get($event, 'data.object');
         $paymentId = data_get($session, 'metadata.payment_id');
@@ -266,9 +277,13 @@ class StripeWebhookService
             return response()->json(['error' => 'Invalid or incomplete checkout session'], 422);
         }
 
-        // Match refund flows: lock payment before booking to avoid lock inversion.
+        $locked = app(\App\Services\BookingLockService::class)
+            ->tryLockSpaceAndBooking((int) $bookingId);
+        if ($locked === null) {
+            return response()->json(['error' => 'Checkout session does not match the local payment'], 422);
+        }
+        [$space, $booking] = $locked;
         $payment = Payment::query()->lockForUpdate()->find((int) $paymentId);
-        $booking = Booking::query()->lockForUpdate()->find((int) $bookingId);
 
         if (! $payment || ! $booking
             || (int) $payment->booking_id !== (int) $booking->id
@@ -321,11 +336,18 @@ class StripeWebhookService
             return response()->json(['error' => 'Stripe event is already associated with a different transaction'], 409);
         }
 
+        $timing = app(StripePaymentTimingEvaluator::class)->assess(
+            $event,
+            $session,
+            $booking->expires_at,
+            $webhookReceivedAt,
+        );
+
         // A historical attempt may prove a real charge even after provider_reference
         // points at a newer Session. Preserve that evidence without overwriting a
         // different paid/refunded state.
         if (in_array($payment->status, [PaymentStatus::Refunded, PaymentStatus::PartiallyRefunded, PaymentStatus::Disputed], true)) {
-            $this->recordCheckoutEvidence($event, $payment, $attempt, $paymentIntentId, 'payment_after_refund');
+            $this->recordCheckoutEvidence($event, $booking, $payment, $attempt, $paymentIntentId, 'payment_after_refund', $webhookReceivedAt);
             $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
             $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
             Log::warning('Stripe Checkout payment evidence arrived for a non-payable local payment.', [
@@ -339,7 +361,7 @@ class StripeWebhookService
 
         if ($payment->status === PaymentStatus::Paid) {
             if ($payment->payment_intent_id !== $paymentIntentId) {
-                $this->recordCheckoutEvidence($event, $payment, $attempt, $paymentIntentId, 'duplicate_payment');
+                $this->recordCheckoutEvidence($event, $booking, $payment, $attempt, $paymentIntentId, 'duplicate_payment', $webhookReceivedAt);
                 $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
                 $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
                 Log::critical('Multiple Stripe PaymentIntents reported paid for one local payment.', [
@@ -350,7 +372,7 @@ class StripeWebhookService
                 return response()->json(['message' => 'Additional payment evidence recorded for reconciliation']);
             }
 
-            $this->recordCheckoutEvidence($event, $payment, $attempt, $paymentIntentId, 'payment');
+            $this->recordCapturedPaymentOnce($event, $booking, $payment, $attempt, $paymentIntentId, 'payment', [], $timing);
             $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
             $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
             return response()->json(['message' => 'Payment already processed']);
@@ -360,47 +382,343 @@ class StripeWebhookService
             return response()->json(['error' => 'Payment is not eligible for checkout completion'], 422);
         }
 
-        if ($booking->status !== BookingStatus::PendingPayment
-            || ! $booking->status->canTransitionTo(BookingStatus::PendingStaffApproval)) {
-            $this->recordCheckoutEvidence($event, $payment, $attempt, $paymentIntentId, 'payment_conflict');
+        // A confirmed booking with a pending payment is an inconsistent local
+        // state. A fresh, matching, timely Stripe capture must be recorded, but
+        // it must not trigger an automatic refund while the booking remains
+        // confirmed. Existing collection/refund evidence takes precedence and
+        // is routed to review instead of being treated as a fresh capture.
+        $confirmedBookingOverlap = false;
+        if ($booking->status === BookingStatus::Confirmed && $payment->status === PaymentStatus::Pending) {
+            $confirmedBookingOverlap = Booking::query()
+                ->where('space_id', $space->id)
+                ->whereKeyNot($booking->id)
+                ->whereIn('status', [
+                    BookingStatus::PendingPayment->value,
+                    BookingStatus::PendingStaffApproval->value,
+                    BookingStatus::Confirmed->value,
+                ])
+                ->where('start_time', '<', $booking->end_time)
+                ->where('end_time', '>', $booking->start_time)
+                ->exists();
+
+            $priorRefundOperation = RefundOperation::query()
+                ->where('payment_id', $payment->id)
+                ->exists();
+            $priorRefundTransaction = PaymentTransaction::query()
+                ->where('payment_id', $payment->id)
+                ->whereIn('type', ['refund', 'partial_refund'])
+                ->exists();
+            $priorCollection = PaymentTransaction::query()
+                ->where('payment_id', $payment->id)
+                ->whereIn('type', ['payment', 'payment_conflict', 'payment_after_refund', 'duplicate_payment'])
+                ->where('meta->payment_intent_id', $paymentIntentId)
+                ->exists();
+
+            if ($priorRefundOperation || $priorRefundTransaction || $priorCollection || $payment->payment_intent_id !== null) {
+                $reason = match (true) {
+                    $priorRefundOperation, $priorRefundTransaction => 'prior_refund_evidence',
+                    $priorCollection => 'payment_intent_already_recorded',
+                    default => 'payment_intent_already_associated',
+                };
+
+                if (! $priorCollection) {
+                    $this->recordCapturedPaymentOnce(
+                        $event,
+                        $booking,
+                        $payment,
+                        $attempt,
+                        $paymentIntentId,
+                        'payment_conflict',
+                        [
+                            'booking_state_at_payment' => $booking->status->value,
+                            'availability_conflict' => $confirmedBookingOverlap,
+                            'conflict_reason' => $reason,
+                        ],
+                        $timing,
+                    );
+                }
+
+                $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
+                Log::critical('Stripe capture evidence for a confirmed booking requires financial review.', [
+                    'payment_id' => $payment->id,
+                    'booking_id' => $booking->id,
+                    'event_id' => $event->id,
+                    'reason' => $reason,
+                    'availability_conflict' => $confirmedBookingOverlap,
+                ]);
+
+                return response()->json(['message' => 'Payment evidence recorded for manual review.']);
+            }
+
+            if ($timing['classification'] === 'provider_success_event_before_or_at_expiry' && ! $confirmedBookingOverlap) {
+                $payment->update([
+                    'status' => PaymentStatus::Paid,
+                    'paid_at' => now(),
+                    'payment_intent_id' => $paymentIntentId,
+                    'provider_reference' => data_get($session, 'id'),
+                ]);
+                $this->recordCapturedPaymentOnce(
+                    $event,
+                    $booking,
+                    $payment,
+                    $attempt,
+                    $paymentIntentId,
+                    'payment_conflict',
+                    [
+                        'booking_state_at_payment' => $booking->status->value,
+                        'availability_conflict' => false,
+                        'conflict_reason' => 'booking_confirmed_while_payment_pending',
+                    ],
+                    $timing,
+                );
+                $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
+                $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
+                Log::critical('A new Stripe capture was recorded for a confirmed booking with a pending local payment; no refund was submitted.', [
+                    'payment_id' => $payment->id,
+                    'booking_id' => $booking->id,
+                    'event_id' => $event->id,
+                    'timing_classification' => $timing['classification'],
+                ]);
+
+                return response()->json(['message' => 'Payment recorded; booking state was preserved for manual review.']);
+            }
+        }
+
+        if ($booking->status === BookingStatus::Cancelled) {
+            // Preserve the terminal cancellation while durably recording a real
+            // late charge and one full-refund operation in this webhook transaction.
+            $payment->update([
+                'status' => PaymentStatus::Paid,
+                'paid_at' => now(),
+                'payment_intent_id' => $paymentIntentId,
+                'provider_reference' => data_get($session, 'id'),
+            ]);
+            $this->recordCapturedPaymentOnce($event, $booking, $payment, $attempt, $paymentIntentId, 'payment', [
+                'booking_was_cancelled' => true,
+            ], $timing);
             $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
             $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
-            Log::critical('Paid Checkout Session conflicts with the current booking state.', [
-                'payment_id' => $payment->id,
+
+            $operation = app(\App\Services\RefundOperationService::class)->reserve(
+                $payment->fresh(),
+                RefundOperationSource::LatePaymentCancellation,
+                null,
+                'late-cancelled-payment:'.$payment->id.':'.$paymentIntentId,
+            );
+
+            DB::afterCommit(function () use ($operation): void {
+                try {
+                    app(\App\Services\RefundSubmissionService::class)->submit((int) $operation->getKey());
+                } catch (\Throwable $exception) {
+                    Log::warning('Late payment refund submission was deferred to reconciliation.', [
+                        'refund_operation_id' => $operation->getKey(),
+                        'exception' => class_basename($exception),
+                    ]);
+                }
+            });
+
+            Log::notice('A successful payment arrived after its booking was cancelled; refund was durably reserved.', [
                 'booking_id' => $booking->id,
+                'payment_id' => $payment->id,
+                'refund_operation_id' => $operation->id,
                 'event_id' => $event->id,
             ]);
 
-            return response()->json(['message' => 'Payment evidence recorded for booking reconciliation']);
+            return response()->json([
+                'message' => 'Late payment recorded; booking remains cancelled and refund is queued.',
+                'refund_operation_id' => $operation->getKey(),
+            ]);
         }
 
-        // All validation and state-transition checks precede the first write. Any
-        // unexpected failure below bubbles out and rolls the whole event transaction back.
-        BookingStatusService::changeStatus($booking, BookingStatus::PendingStaffApproval);
+        // The shared lock helper has already serialized availability decisions
+        // with BookingService::createBooking (Space -> Booking -> Payment).
+        $overlap = $confirmedBookingOverlap || Booking::query()
+            ->where('space_id', $space->id)
+            ->whereKeyNot($booking->id)
+            ->whereIn('status', [
+                BookingStatus::PendingPayment->value,
+                BookingStatus::PendingStaffApproval->value,
+                BookingStatus::Confirmed->value,
+            ])
+            ->where('start_time', '<', $booking->end_time)
+            ->where('end_time', '>', $booking->start_time)
+            ->exists();
+
+        $canActivate = $timing['classification'] === 'provider_success_event_before_or_at_expiry'
+            && $booking->status === BookingStatus::PendingPayment
+            && $booking->status->canTransitionTo(BookingStatus::PendingStaffApproval)
+            && ! $overlap
+            && $booking->start_time->isFuture();
+
+        if ($canActivate) {
+            // Only provider event timing, current booking state, and a serialized
+            // availability check permit activation.
+            BookingStatusService::changeStatus($booking, BookingStatus::PendingStaffApproval);
+            $payment->update([
+                'status' => PaymentStatus::Paid,
+                'paid_at' => now(),
+                'payment_intent_id' => $paymentIntentId,
+                'provider_reference' => data_get($session, 'id'),
+            ]);
+            $this->recordCapturedPaymentOnce($event, $booking, $payment, $attempt, $paymentIntentId, 'payment', [], $timing);
+            $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
+            $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
+
+            DB::afterCommit(fn () => event(new PaymentSucceeded($booking->fresh(), $payment->fresh())));
+
+            return response()->json(['success' => true]);
+        }
+
+        // Stripe's signed event is authoritative for the financial collection, but
+        // booking state is deliberately kept separate from that fact.
         $payment->update([
             'status' => PaymentStatus::Paid,
             'paid_at' => now(),
             'payment_intent_id' => $paymentIntentId,
             'provider_reference' => data_get($session, 'id'),
         ]);
-        PaymentTransaction::firstOrCreate(['stripe_event_id' => $event->id], [
-            'payment_id' => $payment->id,
-            'type' => 'payment',
-            'amount' => $payment->amount,
-            'currency' => $payment->currency,
-            'meta' => ['payment_intent_id' => $paymentIntentId, 'checkout_attempt_id' => $attempt?->uuid],
-        ]);
+        $this->recordCapturedPaymentOnce(
+            $event,
+            $booking,
+            $payment,
+            $attempt,
+            $paymentIntentId,
+            $timing['classification'] === 'requires_review' ? 'payment_conflict' : ($overlap ? 'payment_conflict' : 'payment'),
+            ['booking_state_at_payment' => $booking->status->value, 'availability_conflict' => $overlap],
+            $timing,
+        );
 
         $this->markAttemptSucceeded($attempt, $session, $paymentIntentId);
         $this->scheduleSupersededSessionExpiry($payment->id, (string) data_get($session, 'id'));
 
-        DB::afterCommit(fn () => event(new PaymentSucceeded($booking->fresh(), $payment->fresh())));
+        if ($timing['classification'] === 'requires_review') {
+            Log::critical('Stripe payment succeeded but its timing evidence requires manual review.', [
+                'payment_id' => $payment->id,
+                'booking_id' => $booking->id,
+                'event_id' => $event->id,
+                'reason' => $timing['reason'],
+            ]);
 
-        return response()->json(['success' => true]);
+            return response()->json(['message' => 'Payment recorded; booking activation requires review.']);
+        }
+
+        if ($timing['classification'] === 'provider_success_event_after_expiry'
+            && $booking->status === BookingStatus::PendingPayment) {
+            BookingStatusService::changeStatus($booking, BookingStatus::Expired);
+        } elseif ($overlap && $booking->status === BookingStatus::PendingPayment) {
+            BookingStatusService::changeStatus($booking, BookingStatus::Expired);
+        }
+
+        if ($overlap) {
+            $source = RefundOperationSource::LatePaymentConflict;
+            $requestKey = 'late-payment-conflict:'.$payment->id.':'.$paymentIntentId;
+        } elseif ($timing['classification'] === 'provider_success_event_after_expiry'
+            || ($booking->status === BookingStatus::Expired && $timing['classification'] === 'provider_success_event_before_or_at_expiry')) {
+            $source = RefundOperationSource::LatePaymentExpired;
+            $requestKey = 'late-payment-expired:'.$payment->id.':'.$paymentIntentId;
+        } else {
+            $source = RefundOperationSource::LatePaymentConflict;
+            $requestKey = 'late-payment-conflict:'.$payment->id.':'.$paymentIntentId;
+        }
+
+        $operation = app(\App\Services\RefundOperationService::class)->reserve(
+            $payment->fresh(),
+            $source,
+            null,
+            $requestKey,
+        );
+
+        DB::afterCommit(function () use ($operation): void {
+            try {
+                app(\App\Services\RefundSubmissionService::class)->submit((int) $operation->getKey());
+            } catch (\Throwable $exception) {
+                Log::warning('Late payment refund submission was deferred to reconciliation.', [
+                    'refund_operation_id' => $operation->getKey(),
+                    'exception' => class_basename($exception),
+                ]);
+            }
+        });
+
+        Log::notice('Stripe payment was recorded without activating an ineligible booking; refund was durably reserved.', [
+            'booking_id' => $booking->id,
+            'payment_id' => $payment->id,
+            'refund_operation_id' => $operation->id,
+            'event_id' => $event->id,
+            'timing_classification' => $timing['classification'],
+            'availability_conflict' => $overlap,
+        ]);
+
+        return response()->json([
+            'message' => 'Payment recorded; booking was not activated and refund recovery was reserved.',
+            'refund_operation_id' => $operation->getKey(),
+        ]);
     }
 
-    private function recordCheckoutEvidence(object $event, Payment $payment, ?CheckoutAttempt $attempt, string $paymentIntentId, string $type): void
+    private function recordCheckoutEvidence(
+        object $event,
+        Booking $booking,
+        Payment $payment,
+        ?CheckoutAttempt $attempt,
+        string $paymentIntentId,
+        string $type,
+        CarbonInterface $webhookReceivedAt,
+    ): void
     {
+        $session = data_get($event, 'data.object');
+        PaymentTransaction::firstOrCreate(['stripe_event_id' => $event->id], [
+            'payment_id' => $payment->id,
+            'type' => $type,
+            'amount' => $payment->amount,
+            'currency' => $payment->currency,
+            'meta' => [
+                'booking_id' => $booking->id,
+                'payment_intent_id' => $paymentIntentId,
+                'checkout_attempt_id' => $attempt?->uuid,
+            ] + $this->checkoutTimingEvidence($event, $booking, $session, $webhookReceivedAt),
+        ]);
+    }
+
+    /**
+     * Persist timing evidence additively in the existing JSON metadata column.
+     * `paid_at` intentionally remains the application's webhook-processing time.
+     */
+    private function checkoutTimingEvidence(
+        object $event,
+        Booking $booking,
+        object $session,
+        CarbonInterface $webhookReceivedAt,
+    ): array {
+        return [
+            'stripe_success_timing' => app(StripePaymentTimingEvaluator::class)->assess(
+                $event,
+                $session,
+                $booking->expires_at,
+                $webhookReceivedAt,
+            ),
+        ];
+    }
+
+    /** Record one canonical collection transaction per payment intent. */
+    private function recordCapturedPaymentOnce(
+        object $event,
+        Booking $booking,
+        Payment $payment,
+        ?CheckoutAttempt $attempt,
+        string $paymentIntentId,
+        string $type,
+        array $extraMeta,
+        array $timing,
+    ): void {
+        $alreadyRecorded = PaymentTransaction::query()
+            ->where('payment_id', $payment->id)
+            ->whereIn('type', ['payment', 'payment_conflict'])
+            ->where('meta->payment_intent_id', $paymentIntentId)
+            ->exists();
+
+        if ($alreadyRecorded) {
+            return;
+        }
+
         PaymentTransaction::firstOrCreate(['stripe_event_id' => $event->id], [
             'payment_id' => $payment->id,
             'type' => $type,
@@ -409,7 +727,7 @@ class StripeWebhookService
             'meta' => [
                 'payment_intent_id' => $paymentIntentId,
                 'checkout_attempt_id' => $attempt?->uuid,
-            ],
+            ] + $extraMeta + ['stripe_success_timing' => $timing],
         ]);
     }
 
@@ -466,7 +784,7 @@ class StripeWebhookService
 
                     DB::transaction(function () use ($attempt, $paymentId, $sessionId, $remote): void {
                         $payment = Payment::query()->findOrFail($paymentId);
-                        Booking::query()->lockForUpdate()->findOrFail($payment->booking_id);
+                        app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($payment->booking_id);
                         Payment::query()->lockForUpdate()->findOrFail($paymentId);
                         $lockedAttempt = CheckoutAttempt::query()->lockForUpdate()->findOrFail($attempt->id);
                         if ($lockedAttempt->status !== CheckoutAttemptStatus::Open

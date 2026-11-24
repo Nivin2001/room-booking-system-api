@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
 use App\Models\Booking;
+use App\Models\CheckoutAttempt;
 use App\Models\Space;
 use App\Services\AvailabilityService;
 use App\Services\BookingService;
@@ -109,19 +110,62 @@ class BookingPageController extends Controller
         }
 
         $booking = Booking::query()
-            ->with(['space', 'payment'])
+            ->with(['space', 'payment.refundOperations'])
             ->where('user_id', Auth::guard('web')->id())
             ->findOrFail($booking);
 
         $checkoutReason = $this->stripeCheckoutService->checkoutUnavailableReason($booking);
         $booking->setAttribute('can_start_checkout', $checkoutReason === null);
+        $activeCheckoutAttempt = $booking->payment
+            ? CheckoutAttempt::query()->where('payment_id', $booking->payment->id)->whereNotNull('active_key')->latest('id')->first()
+            : null;
 
         return view('spaces.booking-result', [
             'booking' => $booking,
             'checkoutRequestKey' => (string) Str::uuid(),
             'checkoutSchemaReady' => Schema::hasTable('checkout_attempts'),
             'checkoutUnavailableReason' => $checkoutReason,
+            'activeCheckoutAttempt' => $activeCheckoutAttempt,
         ]);
+    }
+
+    public function checkPaymentStatus(int $booking)
+    {
+        if ($response = $this->authorizeCustomerSession()) {
+            return $response;
+        }
+
+        $booking = $this->ownedBooking($booking);
+
+        try {
+            $result = $this->stripeCheckoutService->reconcileCheckoutAttempt($booking);
+            if (($result['state'] ?? null) === 'checkout_ready'
+                && is_string($result['url'] ?? null)
+                && filter_var($result['url'], FILTER_VALIDATE_URL) !== false
+                && parse_url($result['url'], PHP_URL_SCHEME) === 'https') {
+                return redirect()->away($result['url']);
+            }
+
+            $notice = match ($result['state'] ?? 'unresolved') {
+                'completed' => 'تأكد أن الدفع قد حُسم. تُحدّث حالة الحجز عبر Webhook موثوق من Stripe.',
+                'pending' => 'جلسة الدفع مكتملة أو قيد المعالجة. ننتظر Webhook موثوقًا؛ لا تبدأ محاولة أخرى.',
+                'expired' => 'انتهت جلسة Checkout. يمكنك بدء محاولة جديدة إذا ظل الحجز صالحًا للدفع.',
+                'booking_expired' => 'انتهت صلاحية الحجز أو بدأ موعده. لن نعيد فتح جلسة الدفع.',
+                'ineligible' => 'حالة الدفع الحالية لا تسمح باستكمال Checkout. لم نفتح جلسة دفع جديدة.',
+                'unavailable' => 'لا توجد محاولة دفع نشطة يمكن التحقق منها.',
+                default => 'ما زالت نتيجة Stripe غير محسومة. لم ننشئ جلسة جديدة؛ حاول التحقق لاحقًا.',
+            };
+
+            return redirect()->route('spaces.bookings.confirmation', $booking)->with('payment_notice', $notice);
+        } catch (\Throwable $exception) {
+            Log::warning('Web Checkout reconciliation could not be completed.', [
+                'booking_id' => $booking->id,
+                'exception' => class_basename($exception),
+            ]);
+
+            return redirect()->route('spaces.bookings.confirmation', $booking)
+                ->with('payment_notice', 'تعذر التحقق من نتيجة الدفع الآن. لم ننشئ جلسة جديدة؛ حاول لاحقًا.');
+        }
     }
 
     public function startCheckout(Request $request, int $booking)
@@ -188,11 +232,19 @@ class BookingPageController extends Controller
         }
 
         $booking = $this->ownedBooking($booking);
+        $booking->loadMissing('payment.refundOperations');
+        $checkoutReason = $this->stripeCheckoutService->checkoutUnavailableReason($booking);
+        $booking->setAttribute('can_start_checkout', $checkoutReason === null);
+        $activeCheckoutAttempt = $booking->payment
+            ? CheckoutAttempt::query()->where('payment_id', $booking->payment->id)->whereNotNull('active_key')->latest('id')->first()
+            : null;
 
         return view('spaces.booking-result', [
             'booking' => $booking,
-            'paymentNotice' => 'عاد المتصفح من صفحة الدفع. لا يُعد ذلك تأكيدًا للدفع؛ ستظهر الحالة بعد استلام Webhook موثوق من Stripe.',
+            'checkoutRequestKey' => (string) Str::uuid(),
             'checkoutSchemaReady' => Schema::hasTable('checkout_attempts'),
+            'checkoutUnavailableReason' => $checkoutReason,
+            'activeCheckoutAttempt' => $activeCheckoutAttempt,
         ]);
     }
 

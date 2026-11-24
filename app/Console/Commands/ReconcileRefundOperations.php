@@ -11,11 +11,11 @@ use Throwable;
 
 class ReconcileRefundOperations extends Command
 {
-    protected $signature = 'refunds:reconcile {--limit=100 : Maximum number of unresolved operations to inspect}';
+    protected $signature = 'refunds:reconcile {--limit=100 : Maximum number of unresolved operations to inspect} {--dry-run : Classify local candidates without Stripe requests or database writes}';
 
-    protected $description = 'Reconcile unresolved Stripe refund operations without submitting new refunds';
+    protected $description = 'Recover eligible unsent refunds and reconcile unresolved Stripe refund operations';
 
-    public function handle(RefundReconciliationService $reconciliation): int
+    public function handle(): int
     {
         $limit = filter_var($this->option('limit'), FILTER_VALIDATE_INT);
         if ($limit === false || $limit < 1 || $limit > 1000) {
@@ -25,6 +25,7 @@ class ReconcileRefundOperations extends Command
         }
 
         $candidateStatuses = [
+            RefundOperationStatus::Requested,
             RefundOperationStatus::Processing,
             RefundOperationStatus::Unknown,
             RefundOperationStatus::Pending,
@@ -32,11 +33,47 @@ class ReconcileRefundOperations extends Command
         ];
 
         $operations = RefundOperation::query()
+            ->with('payment:id,payment_intent_id')
             ->whereIn('status', array_map(static fn (RefundOperationStatus $status) => $status->value, $candidateStatuses))
             ->orderByRaw('COALESCE(last_checked_at, requested_at) ASC')
             ->orderBy('id')
             ->limit($limit)
             ->get();
+
+        if ($this->option('dry-run')) {
+            $rows = $operations->map(function (RefundOperation $operation): array {
+                $localSubmissionEligible = $operation->status === RefundOperationStatus::Requested
+                    && $operation->recovery_eligible_at !== null
+                    && $operation->submission_started_at === null;
+
+                $classification = match (true) {
+                    $localSubmissionEligible => 'would_submit_if_executed',
+                    $operation->status === RefundOperationStatus::Requested => 'manual_review_no_safe_submission_proof',
+                    blank($operation->payment?->payment_intent_id) => 'manual_review_missing_payment_intent',
+                    default => 'provider_lookup_only_if_executed',
+                };
+
+                return [
+                    (int) $operation->getKey(),
+                    $operation->status->value,
+                    $operation->requested_at?->diffForHumans() ?? 'unknown',
+                    $classification,
+                    $operation->payment?->payment_intent_id ? 'yes' : 'no',
+                    $operation->stripe_refund_id ? 'yes' : 'no',
+                ];
+            });
+
+            $this->table(
+                ['Refund Operation', 'Status', 'Age', 'Local classification', 'PaymentIntent recorded', 'Refund ID recorded'],
+                $rows->all(),
+            );
+            $this->info(sprintf('Dry run inspected %d operation(s); no Stripe calls or database writes were made.', $operations->count()));
+            $this->comment('Local eligibility is not proof that an actual Stripe submission is safe; this command did not attempt one.');
+
+            return self::SUCCESS;
+        }
+
+        $reconciliation = app(RefundReconciliationService::class);
 
         $resolved = 0;
         $unresolved = 0;

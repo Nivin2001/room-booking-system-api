@@ -41,8 +41,11 @@ class BookingApprovedNotification extends Notification implements ShouldQueue
             'booking_id' => $this->booking->id,
             'message' => 'Your booking has been approved',
             'space_id' => $this->booking->space_id,
-            'time' => $this->booking->start_time,
-             'time' => $this->booking->end_time
+            // Keep the legacy `time` value (previously the effective end time)
+            // while adding explicit fields for new notification consumers.
+            'time' => $this->booking->end_time,
+            'start_time' => $this->booking->start_time,
+            'end_time' => $this->booking->end_time,
         ];
     }
 

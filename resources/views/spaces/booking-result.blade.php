@@ -25,7 +25,7 @@
     @endphp
     <div class="row justify-content-center">
         <div class="col-lg-7">
-            <section class="bg-white border rounded-4 shadow-sm p-4 p-md-5 text-center">
+            <section class="booking-panel p-4 p-md-5 text-center">
                 <div class="detail-icon mx-auto mb-3" aria-hidden="true">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 12 4 4L19 6"/></svg>
                 </div>
@@ -41,7 +41,25 @@
                     @endif
                 </div>
                 @if ($booking->status === \App\Enums\BookingStatus::PendingPayment)
-                    <div class="alert alert-info text-start">الحجز بانتظار الدفع. لن تتغير حالة الدفع عند الرجوع من Stripe؛ التأكيد يتم بعد Webhook موثوق.</div>
+                    @if ($booking->payment?->status === \App\Enums\PaymentStatus::Paid)
+                        <div class="alert alert-success text-start" role="status">تم تسجيل الدفع بنجاح. يجري تحديث حالة الحجز من نتيجة الدفع المسجلة.</div>
+                    @elseif ($booking->payment?->status === \App\Enums\PaymentStatus::Failed)
+                        <div class="alert alert-warning text-start" role="status">لم تكتمل عملية الدفع وفق الحالة المسجلة. تحقق من حالة الحجز قبل المحاولة مجددًا.</div>
+                    @elseif ($booking->expires_at && ! $booking->expires_at->isFuture())
+                        <div class="alert alert-warning text-start" role="status">انتهت صلاحية الحجز. لن نعرض إجراء دفع لهذا الموعد.</div>
+                    @elseif ($booking->payment?->status === \App\Enums\PaymentStatus::Processing && $activeCheckoutAttempt?->status === \App\Enums\CheckoutAttemptStatus::Unknown)
+                        <div class="alert alert-warning text-start" role="status"><strong>نتيجة الدفع غير محسومة.</strong> لن نبدأ جلسة جديدة حتى نتحقق من المحاولة السابقة.</div>
+                    @elseif ($activeCheckoutAttempt?->status === \App\Enums\CheckoutAttemptStatus::Complete)
+                        <div class="alert alert-info text-start" role="status"><strong>الدفع قيد التحقق.</strong> اكتملت جلسة Checkout؛ ننتظر Webhook موثوقًا من Stripe لتأكيد النتيجة.</div>
+                    @else
+                        <div class="alert alert-info text-start">الحجز بانتظار الدفع. العودة من Stripe لا تؤكد الدفع؛ ننتظر Webhook موثوقًا لتحديث الحالة.</div>
+                    @endif
+                    @if ($activeCheckoutAttempt?->status === \App\Enums\CheckoutAttemptStatus::Unknown)
+                        <form method="POST" action="{{ route('spaces.bookings.check-payment-status', $booking->id) }}" class="mb-3 text-start">
+                            @csrf
+                            <button type="submit" class="btn btn-outline-secondary">تحقق من حالة الدفع</button>
+                        </form>
+                    @endif
                     @if (isset($checkoutSchemaReady) && ! $checkoutSchemaReady)
                         <div class="alert alert-warning text-start">بدء الدفع غير متاح في هذه البيئة حتى تجهيز مخطط Checkout. لم يتم تغيير قاعدة العرض.</div>
                     @endif
@@ -52,8 +70,8 @@
                 @if ($errors->has('checkout'))
                     <div class="alert alert-danger text-start" role="alert">{{ $errors->first('checkout') }}</div>
                 @endif
-                @if (! ($booking->can_start_checkout ?? false) && ! (isset($checkoutSchemaReady) && ! $checkoutSchemaReady))
-                    <x-checkout-unavailable :reason="$checkoutUnavailableReason ?? null" class="mb-3 text-start" />
+                @if ($booking->status !== \App\Enums\BookingStatus::PendingPayment && ! (isset($checkoutSchemaReady) && ! $checkoutSchemaReady))
+                    <x-customer-booking-status :booking="$booking" :reason="$checkoutUnavailableReason ?? null" class="mb-3 text-start" />
                 @endif
                 @if ($booking->status === \App\Enums\BookingStatus::PendingPayment
                     && ($booking->can_start_checkout ?? false)

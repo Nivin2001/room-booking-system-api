@@ -11,4 +11,14 @@ namespace App\Enums;
     case Refunded = 'refunded';
     case PartiallyRefunded = 'partially_refunded';
     case Disputed = 'disputed';
+
+    public function hasSuccessfulCharge(): bool
+    {
+        return in_array($this, [
+            self::Paid,
+            self::Refunded,
+            self::PartiallyRefunded,
+            self::Disputed,
+        ], true);
+    }
 }

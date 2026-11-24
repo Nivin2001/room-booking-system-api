@@ -5,7 +5,7 @@ namespace App\Console\Commands;
 use Illuminate\Console\Command;
 use App\Models\Booking;
 use App\Enums\BookingStatus;
-use App\Services\BookingStatusService;
+use App\Services\PendingBookingExpiryService;
 
 class ExpirePendingBookings extends Command
 {
@@ -13,34 +13,35 @@ class ExpirePendingBookings extends Command
 
     protected $description = 'Expire unpaid bookings';
 
-    public function handle(): int
+    public function handle(PendingBookingExpiryService $expiry): int
     {
-        $bookings = Booking::where(
-                'status',
-                BookingStatus::PendingPayment
-            )
-            ->where(
-                'expires_at',
-                '<=',
-                now()
-            )
-            ->get();
+        $candidateIds = Booking::query()
+            ->where('status', BookingStatus::PendingPayment)
+            ->whereNotNull('expires_at')
+            ->where('expires_at', '<=', now())
+            ->orderBy('expires_at')
+            ->orderBy('id')
+            ->pluck('id');
 
+        $expired = 0;
+        $deferred = 0;
+        $skipped = 0;
 
-        foreach ($bookings as $booking) {
-
-            BookingStatusService::changeStatus(
-                $booking,
-                BookingStatus::Expired
-            );
-
+        foreach ($candidateIds as $bookingId) {
+            $result = $expiry->expireIfSafe((int) $bookingId);
+            match ($result['state']) {
+                'expired' => $expired++,
+                'deferred' => $deferred++,
+                default => $skipped++,
+            };
         }
 
-
-        $this->info(
-            $bookings->count().' bookings expired'
-        );
-
+        $this->info(sprintf(
+            '%d booking(s) expired; %d deferred for recovery/review; %d skipped.',
+            $expired,
+            $deferred,
+            $skipped,
+        ));
 
         return Command::SUCCESS;
     }

@@ -27,6 +27,7 @@ class BookingService
         protected StripeRefundService $stripeRefundService,
         protected RefundOperationService $refundOperationService,
         protected RefundOutcomeService $refundOutcomeService,
+        protected RefundSubmissionService $refundSubmissionService,
     ) {}
 
 //    public function createBooking($user, array $data): Booking
@@ -195,21 +196,23 @@ class BookingService
     public function updateBooking($user, $id, array $data): Booking
     {
         return DB::transaction(function () use ($user, $id, $data) {
-            $booking = Booking::where('id', $id)
-                ->where('user_id', $user->id)
-                ->lockForUpdate()
-                ->firstOrFail();
-
-            $space = Space::query()
-                ->lockForUpdate()
-                ->findOrFail($booking->space_id);
-
-            if ($booking->status === BookingStatus::Cancelled) {
-                throw new \Exception('Cannot update a cancelled booking');
+            [$space, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($id);
+            if ((int) $booking->user_id !== (int) $user->id) {
+                throw (new \Illuminate\Database\Eloquent\ModelNotFoundException)->setModel(Booking::class, [$id]);
             }
 
-            if ($booking->status === BookingStatus::Confirmed) {
-                throw new \DomainException('Cannot update a confirmed booking. Please cancel and rebook or request reschedule');
+            // Keep this guard in the service as well as the Policy: callers
+            // outside the HTTP controller must not reschedule a charged booking.
+            $payment = $booking->payment()
+                ->lockForUpdate()
+                ->first();
+
+            if ($payment?->status?->hasSuccessfulCharge()) {
+                throw new \DomainException('Cannot update a booking with a successful payment.');
+            }
+
+            if ($booking->status !== BookingStatus::PendingPayment) {
+                throw new \DomainException('Only unpaid bookings awaiting payment can be updated.');
             }
 
             if (now()->greaterThan($booking->start_time)) {
@@ -245,41 +248,22 @@ class BookingService
 
 public function cancelBooking(User $user, int|string $id, ?string $requestKey = null): Booking
 {
-    $snapshot = Booking::with('payment')->where('id', $id)
-        ->where('user_id', $user->id)
-        ->firstOrFail();
+    [$booking, $operation, $shouldSubmit, $payment] = DB::transaction(function () use ($user, $id, $requestKey) {
+        // Shared order: Space -> Booking -> Payment -> RefundOperation.
+        [, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($id);
+        if ((int) $booking->user_id !== (int) $user->id) {
+            throw (new \Illuminate\Database\Eloquent\ModelNotFoundException)->setModel(Booking::class, [$id]);
+        }
+        $payment = Payment::query()->where('booking_id', $booking->id)->lockForUpdate()->first();
 
-    $paymentId = $snapshot->payment?->id;
-
-    if ($paymentId === null) {
-        return DB::transaction(function () use ($user, $id) {
-            $booking = Booking::query()
-                ->where('user_id', $user->id)
-                ->lockForUpdate()
-                ->findOrFail($id);
-
+        if (! $payment) {
             $this->assertCustomerMayCancel($booking);
-
             if ($booking->status === BookingStatus::Confirmed) {
                 throw new \DomainException('A confirmed booking requires a paid payment before cancellation.');
             }
-
             BookingStatusService::changeStatus($booking, BookingStatus::Cancelled);
 
-            return $booking->fresh();
-        }, 3);
-    }
-
-    [$booking, $operation, $shouldSubmit, $payment] = DB::transaction(function () use ($user, $id, $paymentId, $requestKey) {
-        // Lock order: Payment -> Booking -> RefundOperation, matching the current payment-first webhook order.
-        $payment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
-        $booking = Booking::query()
-            ->where('user_id', $user->id)
-            ->lockForUpdate()
-            ->findOrFail($id);
-
-        if ((int) $payment->booking_id !== (int) $booking->id) {
-            throw new \DomainException('The booking payment relationship changed; retry the request.');
+            return [$booking->fresh(), null, false, null];
         }
 
         if ($booking->status === BookingStatus::PendingStaffApproval) {
@@ -345,13 +329,6 @@ public function cancelBooking(User $user, int|string $id, ?string $requestKey = 
 
         $shouldSubmit = $operation->status === RefundOperationStatus::Requested;
 
-        if ($shouldSubmit) {
-            $operation = $this->refundOperationService->transition(
-                $operation,
-                RefundOperationStatus::Processing,
-            );
-        }
-
         return [$booking, $operation, $shouldSubmit, $payment];
     }, 3);
 
@@ -363,31 +340,7 @@ public function cancelBooking(User $user, int|string $id, ?string $requestKey = 
         return $this->withRefundOperation($booking, $operation);
     }
 
-    try {
-        $refund = $this->stripeRefundService->refund($payment, $operation);
-    } catch (\Throwable $exception) {
-        Log::warning('Stripe refund response is unknown; operation remains active.', [
-            'refund_operation_id' => $operation->id,
-            'exception' => class_basename($exception),
-        ]);
-
-        $operation = $this->recordRefundOutcome(
-            $user,
-            $operation,
-            RefundOperationStatus::Unknown,
-            null,
-            class_basename($exception),
-        );
-
-        return $this->withRefundOperation($booking->fresh(), $operation);
-    }
-
-    $operation = $this->refundOutcomeService->recordStripeRefundObject(
-        $operation,
-        $refund,
-        RefundOperationEvidence::ProviderResponse,
-        $user,
-    );
+    $operation = $this->refundSubmissionService->submit($operation);
 
     return $this->withRefundOperation($booking->fresh(), $operation);
 }

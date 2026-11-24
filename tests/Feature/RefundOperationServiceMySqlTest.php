@@ -20,6 +20,7 @@ use App\Services\RefundReconciliationService;
 use App\Services\BookingService;
 use App\Services\stripe\StripeRefundService;
 use App\Services\stripe\StripeWebhookService;
+use Carbon\CarbonImmutable;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Artisan;
@@ -61,7 +62,7 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
         config([
             'database.default' => 'mysql',
             'database.connections.mysql.driver' => 'mysql',
-            'database.connections.mysql.host' => '127.0.0.1',
+            'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
         ]);
@@ -141,6 +142,52 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
         $this->assertStringNotContainsString('+15555550999', json_encode($webhookLog->payload));
     }
 
+    public function test_late_webhook_persists_stripe_success_event_time_separately_from_local_paid_at(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $base = CarbonImmutable::now(config('app.timezone'))->startOfSecond();
+        $booking->update(['expires_at' => $base->addMinutes(10)]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_timing_late_delivery_'.$payment->id, $base->addMinutes(5)->timestamp);
+        $receivedAt = $base->addMinutes(20);
+
+        $response = (new StripeWebhookService)->processEvent($event, [], $receivedAt);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $transaction = PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail();
+        $timing = $transaction->meta['stripe_success_timing'];
+        $this->assertSame('provider_success_event_before_or_at_expiry', $timing['classification']);
+        $this->assertSame($base->addMinutes(5)->utc()->toIso8601String(), $timing['stripe_event_created_at_utc']);
+        $this->assertSame($receivedAt->utc()->toIso8601String(), $timing['webhook_received_at_utc']);
+        $this->assertTrue($payment->fresh()->paid_at->lt(CarbonImmutable::parse($timing['webhook_received_at_utc'])));
+
+        (new StripeWebhookService)->processEvent($event, [], $receivedAt->addMinute());
+        $this->assertSame(1, PaymentTransaction::query()->where('stripe_event_id', $event->id)->count());
+        $this->assertSame($receivedAt->utc()->toIso8601String(), PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail()->meta['stripe_success_timing']['webhook_received_at_utc']);
+    }
+
+    public function test_missing_or_after_expiry_stripe_event_time_is_persisted_as_review_or_late_evidence(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $base = CarbonImmutable::now(config('app.timezone'))->startOfSecond();
+        $booking->update(['expires_at' => $base->addMinutes(5)]);
+
+        $lateEvent = $this->checkoutCompletedEvent($payment, $booking, 'evt_timing_after_expiry_'.$payment->id, $base->addMinutes(8)->timestamp);
+        $lateResponse = (new StripeWebhookService)->processEvent($lateEvent, [], $base->addMinutes(15));
+        $this->assertSame(200, $lateResponse->getStatusCode());
+        $lateTransaction = PaymentTransaction::query()->where('stripe_event_id', $lateEvent->id)->firstOrFail();
+        $this->assertSame('provider_success_event_after_expiry', $lateTransaction->meta['stripe_success_timing']['classification']);
+
+        [$secondPayment, $secondBooking] = $this->makePendingCheckout();
+        $secondBooking->update(['expires_at' => $base->addMinutes(10)]);
+        $missingTime = $this->checkoutCompletedEvent($secondPayment, $secondBooking, 'evt_timing_missing_'.$secondPayment->id);
+        unset($missingTime->created);
+        $missingResponse = (new StripeWebhookService)->processEvent($missingTime, [], $base->addMinute());
+        $this->assertSame(200, $missingResponse->getStatusCode());
+        $missingTransaction = PaymentTransaction::query()->where('stripe_event_id', $missingTime->id)->firstOrFail();
+        $this->assertSame('requires_review', $missingTransaction->meta['stripe_success_timing']['classification']);
+        $this->assertSame('missing_stripe_event_created', $missingTransaction->meta['stripe_success_timing']['reason']);
+    }
+
     public function test_stale_checkout_success_cannot_change_a_refunded_payment_back_to_paid(): void
     {
         [$payment, $booking] = $this->makePendingCheckout();
@@ -201,13 +248,16 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
         $response = (new StripeWebhookService)->processEvent($event, []);
 
         $this->assertSame(200, $response->getStatusCode());
-        $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
         $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
 
         $transaction = PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail();
         $this->assertSame($payment->id, $transaction->payment_id);
         $this->assertSame('payment_conflict', $transaction->type);
         $this->assertSame('pi_checkout_'.$payment->id, $transaction->meta['payment_intent_id']);
+        $this->assertSame('booking_confirmed_while_payment_pending', $transaction->meta['conflict_reason']);
+        $this->assertSame('provider_success_event_before_or_at_expiry', $transaction->meta['stripe_success_timing']['classification']);
+        $this->assertSame(0, RefundOperation::query()->where('payment_id', $payment->id)->count());
 
         $log = WebhookLog::query()->where('event_id', $event->id)->firstOrFail();
         $this->assertNotNull($log->processed_at);
@@ -216,8 +266,116 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
 
         $this->assertSame(200, $duplicateResponse->getStatusCode());
         $this->assertSame(1, PaymentTransaction::query()->where('stripe_event_id', $event->id)->count());
+        $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $payment->id)->where('meta->payment_intent_id', 'pi_checkout_'.$payment->id)->count());
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame(0, RefundOperation::query()->where('payment_id', $payment->id)->count());
+    }
+
+    public function test_confirmed_booking_with_prior_refund_evidence_is_recorded_for_review_without_new_refund(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $payment->update([
+            'status' => PaymentStatus::Paid,
+            'paid_at' => now(),
+            'payment_intent_id' => 'pi_refund_history_'.$payment->id,
+        ]);
+        $customer = User::query()->findOrFail($booking->user_id);
+        $existingRefund = app(RefundOperationService::class)->reserve(
+            $payment->fresh(),
+            RefundOperationSource::CustomerCancel,
+            $customer,
+            'preexisting-refund-'.$payment->id,
+        );
+        $payment->update(['status' => PaymentStatus::Pending, 'paid_at' => null, 'payment_intent_id' => null]);
+        $booking->update(['status' => BookingStatus::Confirmed]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_confirmed_prior_refund_'.$payment->id);
+
+        $response = app(StripeWebhookService::class)->processEvent($event, []);
+
+        $transaction = PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail();
+        $this->assertSame(200, $response->getStatusCode());
         $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
         $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame('payment_conflict', $transaction->type);
+        $this->assertSame('prior_refund_evidence', $transaction->meta['conflict_reason']);
+        $this->assertSame($existingRefund->id, RefundOperation::query()->where('payment_id', $payment->id)->sole()->id);
+        $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $payment->id)->count());
+
+        app(StripeWebhookService::class)->processEvent($event, []);
+        $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $payment->id)->count());
+        $this->assertSame(1, RefundOperation::query()->where('payment_id', $payment->id)->count());
+    }
+
+    public function test_confirmed_booking_with_preassociated_payment_intent_is_not_treated_as_a_new_capture(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $booking->update(['status' => BookingStatus::Confirmed]);
+        $payment->update(['payment_intent_id' => 'pi_checkout_'.$payment->id]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_confirmed_preassociated_intent_'.$payment->id);
+
+        $response = app(StripeWebhookService::class)->processEvent($event, []);
+
+        $transaction = PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail();
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame('payment_conflict', $transaction->type);
+        $this->assertSame('payment_intent_already_associated', $transaction->meta['conflict_reason']);
+        $this->assertSame(0, RefundOperation::query()->where('payment_id', $payment->id)->count());
+    }
+
+    public function test_confirmed_booking_with_an_existing_capture_transaction_is_not_recorded_twice(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $booking->update(['status' => BookingStatus::Confirmed]);
+        $paymentIntentId = 'pi_checkout_'.$payment->id;
+        $payment->update(['payment_intent_id' => $paymentIntentId]);
+        PaymentTransaction::query()->create([
+            'payment_id' => $payment->id,
+            'type' => 'payment_conflict',
+            'amount' => $payment->amount,
+            'currency' => $payment->currency,
+            'stripe_event_id' => 'evt_prior_capture_'.$payment->id,
+            'meta' => ['payment_intent_id' => $paymentIntentId],
+        ]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_confirmed_existing_capture_'.$payment->id);
+
+        $response = app(StripeWebhookService::class)->processEvent($event, []);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $payment->id)->count());
+        $this->assertSame(0, RefundOperation::query()->where('payment_id', $payment->id)->count());
+    }
+
+    public function test_confirmed_booking_with_an_overlap_keeps_the_existing_conflict_refund_path(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $booking->update(['status' => BookingStatus::Confirmed]);
+        Booking::query()->create([
+            'user_id' => $booking->user_id,
+            'space_id' => $booking->space_id,
+            'start_time' => $booking->start_time,
+            'end_time' => $booking->end_time,
+            'total_amount' => $booking->total_amount,
+            'currency' => $booking->currency,
+            'status' => BookingStatus::PendingStaffApproval,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_confirmed_overlap_'.$payment->id);
+
+        $response = app(StripeWebhookService::class)->processEvent($event, []);
+
+        $operation = RefundOperation::query()->where('payment_id', $payment->id)->firstOrFail();
+        $transaction = PaymentTransaction::query()->where('stripe_event_id', $event->id)->firstOrFail();
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame('payment_conflict', $transaction->type);
+        $this->assertTrue($transaction->meta['availability_conflict']);
+        $this->assertSame(RefundOperationSource::LatePaymentConflict, $operation->source);
     }
 
     public function test_booking_transition_exception_rolls_back_all_checkout_writes(): void
@@ -594,6 +752,478 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
         $this->assertSame(1, $stripeCalls);
     }
 
+    public function test_reconciliation_submits_a_new_eligible_operation_that_was_never_claimed(): void
+    {
+        [$payment, $customer] = $this->makePaidPayment();
+        $operation = app(RefundOperationService::class)->reserve(
+            $payment,
+            RefundOperationSource::CustomerCancel,
+            $customer,
+            'recovery-new-'.$payment->id,
+        );
+        $this->assertNotNull($operation->recovery_eligible_at);
+        $this->assertNull($operation->submission_started_at);
+
+        $stripeCalls = 0;
+        $transactionLevel = DB::connection('mysql')->transactionLevel();
+        $this->fakeStripeRefundService(function (Payment $received, RefundOperation $claimed) use ($payment, &$stripeCalls, $transactionLevel) {
+            $stripeCalls++;
+            $this->assertSame($payment->id, $received->id);
+            $this->assertSame(RefundOperationStatus::Processing, $claimed->status);
+            $this->assertNotNull($claimed->submission_started_at);
+            $this->assertSame($transactionLevel, DB::connection('mysql')->transactionLevel());
+
+            return (object) ['id' => 're_recovered_'.$payment->id, 'status' => 'succeeded'];
+        });
+        $this->mockRedisReconciliationLock((int) $operation->id, true);
+
+        $recovered = app(RefundReconciliationService::class)->reconcile($operation);
+
+        $this->assertSame(1, $stripeCalls);
+        $this->assertSame(RefundOperationStatus::Succeeded, $recovered->status);
+        $this->assertSame(1, $recovered->attempt_count);
+        $this->assertNotNull($recovered->submission_started_at);
+        $this->assertSame(PaymentStatus::Refunded, $payment->fresh()->status);
+    }
+
+    public function test_legacy_requested_operation_without_recovery_eligibility_is_never_resubmitted(): void
+    {
+        [$payment, $customer] = $this->makePaidPayment();
+        $operation = app(RefundOperationService::class)->reserve(
+            $payment,
+            RefundOperationSource::CustomerCancel,
+            $customer,
+            'recovery-legacy-'.$payment->id,
+        );
+        $operation->forceFill(['recovery_eligible_at' => null, 'submission_started_at' => null])->save();
+        $this->mockRedisReconciliationLock((int) $operation->id, true);
+        $this->fakeStripeRefundService(fn () => throw new RuntimeException('Legacy requests must never be resubmitted.'));
+        $this->fakeStripeRefundLookup(
+            fn () => throw new RuntimeException('No provider lookup is possible without a submission marker.'),
+            fn () => throw new RuntimeException('No provider lookup is possible without a submission marker.'),
+        );
+
+        $result = app(RefundReconciliationService::class)->reconcile($operation);
+
+        $this->assertSame(RefundOperationStatus::Requested, $result->status);
+        $this->assertNull($result->submission_started_at);
+        $this->assertNull($result->recovery_eligible_at);
+        $this->assertNotNull($result->last_checked_at);
+        $this->assertStringContainsString('manual reconciliation', $result->last_error);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+    }
+
+    public function test_started_submission_is_never_resubmitted_after_worker_restart_or_idempotency_window(): void
+    {
+        [$payment, $customer] = $this->makePaidPayment();
+        $operation = app(RefundOperationService::class)->reserve(
+            $payment,
+            RefundOperationSource::CustomerCancel,
+            $customer,
+            'recovery-started-'.$payment->id,
+        );
+        $operation = app(RefundOperationService::class)->beginSubmission((int) $operation->id);
+        $this->assertNotNull($operation->submission_started_at);
+        $operation->forceFill(['submission_started_at' => now()->subDays(3)])->save();
+
+        $stripeCalls = 0;
+        $this->fakeStripeRefundService(function () use (&$stripeCalls) {
+            $stripeCalls++;
+            throw new RuntimeException('An already-started operation must not be submitted again.');
+        });
+        $lookupCalls = 0;
+        $this->fakeStripeRefundLookup(
+            fn () => throw new RuntimeException('There is no known Refund ID.'),
+            function (string $paymentIntentId) use ($payment, &$lookupCalls): array {
+                $lookupCalls++;
+                $this->assertSame($payment->payment_intent_id, $paymentIntentId);
+
+                return [];
+            },
+        );
+        $this->mockRedisReconciliationLock((int) $operation->id, true);
+
+        $result = app(RefundReconciliationService::class)->reconcile($operation);
+
+        $this->assertSame(0, $stripeCalls);
+        $this->assertSame(1, $lookupCalls);
+        $this->assertSame(RefundOperationStatus::Processing, $result->status);
+        $this->assertNotNull($result->submission_started_at);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+    }
+
+    public function test_provider_response_followed_by_local_save_failure_is_reconciled_without_resubmission(): void
+    {
+        [$payment, $customer] = $this->makePaidPayment();
+        $operation = app(RefundOperationService::class)->reserve(
+            $payment,
+            RefundOperationSource::CustomerCancel,
+            $customer,
+            'recovery-save-failure-'.$payment->id,
+        );
+        $stripeCalls = 0;
+        $this->fakeStripeRefundService(function (Payment $received, RefundOperation $claimed) use ($payment, &$stripeCalls) {
+            $stripeCalls++;
+            return (object) [
+                'id' => 're_after_response_'.$payment->id,
+                'status' => 'succeeded',
+                'payment_intent' => $received->payment_intent_id,
+                'amount' => $claimed->amount_minor,
+                'currency' => strtolower($claimed->currency),
+                'metadata' => (object) ['refund_operation_id' => (string) $claimed->id],
+            ];
+        });
+        $this->mock(\App\Services\RefundOutcomeService::class)
+            ->shouldReceive('recordStripeRefundObject')
+            ->once()
+            ->andThrow(new RuntimeException('Simulated local persistence failure after provider response.'));
+
+        try {
+            app(\App\Services\RefundSubmissionService::class)->submit($operation);
+            $this->fail('The simulated local result write failure should propagate.');
+        } catch (RuntimeException $exception) {
+            $this->assertStringContainsString('persistence failure', $exception->getMessage());
+        }
+
+        $inFlight = $operation->fresh();
+        $this->assertSame(RefundOperationStatus::Processing, $inFlight->status);
+        $this->assertNotNull($inFlight->submission_started_at);
+        $this->assertSame(1, $stripeCalls);
+
+        $lookupCalls = 0;
+        $this->fakeStripeRefundLookup(
+            fn () => throw new RuntimeException('No refund ID was saved locally.'),
+            function (string $paymentIntentId) use ($operation, $payment, &$lookupCalls): array {
+                $lookupCalls++;
+                $this->assertSame($payment->payment_intent_id, $paymentIntentId);
+
+                return [$this->stripeRefundCandidate($operation, $payment, 're_after_response_'.$payment->id, 'succeeded')];
+            },
+        );
+        $this->app->instance(\App\Services\RefundOutcomeService::class, new \App\Services\RefundOutcomeService(app(RefundOperationService::class)));
+        $this->mockRedisReconciliationLock((int) $operation->id, true);
+
+        $result = app(RefundReconciliationService::class)->reconcile($inFlight);
+
+        $this->assertSame(1, $stripeCalls);
+        $this->assertSame(1, $lookupCalls);
+        $this->assertSame(RefundOperationStatus::Succeeded, $result->status);
+        $this->assertSame(PaymentStatus::Refunded, $payment->fresh()->status);
+        $this->assertSame(1, PaymentTransaction::query()->where('refund_operation_id', $operation->id)->count());
+    }
+
+    public function test_late_payment_after_cancellation_is_recorded_and_recovered_without_reactivating_booking(): void
+    {
+        [$payment, $booking] = $this->makePendingCheckout();
+        $booking->update(['status' => BookingStatus::Cancelled]);
+        $event = $this->checkoutCompletedEvent($payment, $booking, 'evt_late_cancelled_'.$payment->id);
+
+        $response = app(StripeWebhookService::class)->processEvent($event);
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(BookingStatus::Cancelled, $booking->fresh()->status);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+        $this->assertNotNull($payment->fresh()->paid_at);
+        $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $payment->id)->where('type', 'payment')->count());
+
+        $operation = RefundOperation::query()->where('payment_id', $payment->id)->firstOrFail();
+        $this->assertSame(RefundOperationSource::LatePaymentCancellation, $operation->source);
+        $this->assertSame(RefundOperationStatus::Requested, $operation->status);
+        $this->assertNotNull($operation->recovery_eligible_at);
+        $this->assertNull($operation->submission_started_at);
+
+        $duplicate = app(StripeWebhookService::class)->processEvent($event);
+        $this->assertSame(200, $duplicate->getStatusCode());
+        $this->assertSame(1, RefundOperation::query()->where('payment_id', $payment->id)->count());
+        $this->assertSame(0, PaymentTransaction::query()->where('payment_id', $payment->id)->where('type', 'refund')->count());
+
+        $stripeSubmissions = 0;
+        $this->fakeStripeRefundService(function (Payment $received, RefundOperation $claimed) use ($payment, &$stripeSubmissions) {
+            $stripeSubmissions++;
+            $this->assertSame($payment->id, $received->id);
+            $this->assertNotNull($claimed->submission_started_at);
+
+            return (object) ['id' => 're_late_cancelled_'.$payment->id, 'status' => 'succeeded'];
+        });
+        $this->mockRedisReconciliationLock((int) $operation->id, true);
+
+        $exitCode = Artisan::call('refunds:reconcile', ['--limit' => 100]);
+
+        $this->assertSame(0, $exitCode);
+        $this->assertSame(1, $stripeSubmissions);
+        $this->assertSame(RefundOperationStatus::Succeeded, $operation->fresh()->status);
+        $this->assertSame(PaymentStatus::Refunded, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Cancelled, $booking->fresh()->status);
+        $this->assertSame(1, PaymentTransaction::query()->where('refund_operation_id', $operation->id)->where('type', 'refund')->count());
+    }
+
+    public function test_payment_success_webhook_racing_customer_cancellation_keeps_a_consistent_final_state(): void
+    {
+        if (! function_exists('proc_open')) {
+            $this->fail('proc_open is unavailable; independent MySQL race workers cannot run.');
+        }
+
+        [$payment, $booking] = $this->makePendingCheckout();
+        $paymentId = (int) $payment->id;
+        $bookingId = (int) $booking->id;
+        $customerId = (int) $booking->user_id;
+        $eventId = 'evt_cancel_webhook_race_'.$paymentId;
+        DB::connection('mysql')->commit();
+        $this->transactionStarted = false;
+        $workers = [];
+
+        $workerCode = <<<'PHP'
+$projectRoot = __PROJECT_ROOT__;
+require $projectRoot.'/vendor/autoload.php';
+$app = require $projectRoot.'/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+if ($app->configurationIsCached()) { fwrite(STDERR, "CONFIG_CACHED\n"); exit(20); }
+config(['database.default'=>'mysql','database.connections.mysql.driver'=>'mysql','database.connections.mysql.host'=>'localhost','database.connections.mysql.database'=>'room_booking_refund_test','database.connections.mysql.url'=>null,'cache.default'=>'array','services.stripe.secret'=>'sk_test_worker_fake']);
+Illuminate\Support\Facades\DB::purge('mysql');
+$db=Illuminate\Support\Facades\DB::connection('mysql');
+if ($db->selectOne('SELECT DATABASE() AS db')->db !== 'room_booking_refund_test') { fwrite(STDERR, "DB_MISMATCH\n"); exit(21); }
+$role=__ROLE__;
+fwrite(STDERR, "READY\n"); fflush(STDERR);
+fgets(STDIN);
+try {
+    if ($role === 'cancel') {
+        $user=App\Models\User::query()->findOrFail(__CUSTOMER_ID__);
+        app(App\Services\BookingService::class)->cancelBooking($user, __BOOKING_ID__);
+        fwrite(STDERR, "CANCELLED\n"); fflush(STDERR);
+    } else {
+        $payment=App\Models\Payment::query()->findOrFail(__PAYMENT_ID__);
+        $booking=App\Models\Booking::query()->findOrFail(__BOOKING_ID__);
+        $session=(object)['id'=>$payment->provider_reference,'created'=>time()-30,'mode'=>'payment','payment_status'=>'paid','payment_intent'=>'pi_checkout_'.$payment->id,'amount_total'=>1250,'currency'=>'usd','metadata'=>(object)['payment_id'=>(string)$payment->id,'booking_id'=>(string)$booking->id]];
+        $event=(object)['id'=>__EVENT_ID__,'type'=>'checkout.session.completed','created'=>time(),'data'=>(object)['object'=>$session]];
+        $fake=new class extends App\Services\stripe\StripeRefundService {
+            public function refund(App\Models\Payment $payment, App\Models\RefundOperation $operation) {
+                if (Illuminate\Support\Facades\DB::connection()->transactionLevel() !== 0) { throw new RuntimeException('Stripe Refund was invoked inside a database transaction.'); }
+                return (object)['id'=>'re_race_'.$operation->id,'status'=>'succeeded','payment_intent'=>$payment->payment_intent_id,'amount'=>(int)$operation->amount_minor,'currency'=>strtolower($operation->currency),'metadata'=>(object)['refund_operation_id'=>(string)$operation->id]];
+            }
+        };
+        $app->instance(App\Services\stripe\StripeRefundService::class, $fake);
+        $response=app(App\Services\stripe\StripeWebhookService::class)->processEvent($event);
+        fwrite(STDERR, "WEBHOOK:".$response->getStatusCode()."\n"); fflush(STDERR);
+        if ($response->getStatusCode() >= 400) { exit(22); }
+    }
+} catch (Throwable $exception) {
+    if ($role === 'cancel' && $exception instanceof DomainException) { fwrite(STDERR, "CANCEL_BLOCKED\n"); exit(0); }
+    fwrite(STDERR, "WORKER_ERROR:".$exception::class."\n"); exit(23);
+}
+PHP;
+
+        foreach (['cancel', 'webhook'] as $role) {
+            $code = str_replace(
+                ['__PROJECT_ROOT__', '__ROLE__', '__CUSTOMER_ID__', '__BOOKING_ID__', '__PAYMENT_ID__', '__EVENT_ID__'],
+                [var_export(dirname(__DIR__, 2), true), var_export($role, true), (string) $customerId, (string) $bookingId, (string) $paymentId, var_export($eventId, true)],
+                $workerCode,
+            );
+            $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+            $process = proc_open([PHP_BINARY, '-r', $code], $descriptors, $pipes, dirname(__DIR__, 2));
+            if (! is_resource($process)) {
+                $this->fail('Unable to start an independent payment/cancellation worker.');
+            }
+            $workers[] = ['process' => $process, 'stdin' => $pipes[0], 'stdout' => $pipes[1], 'stderr' => $pipes[2]];
+        }
+
+        try {
+            foreach ($workers as $worker) {
+                stream_set_timeout($worker['stderr'], 10);
+                $this->assertSame('READY', trim((string) fgets($worker['stderr'])));
+            }
+            foreach ($workers as $worker) {
+                fwrite($worker['stdin'], "GO\n");
+                fflush($worker['stdin']);
+            }
+            $results = [];
+            foreach ($workers as $worker) {
+                stream_set_timeout($worker['stderr'], 20);
+                $results[] = trim((string) fgets($worker['stderr']));
+            }
+            $this->assertTrue(in_array('CANCELLED', $results, true) || in_array('CANCEL_BLOCKED', $results, true));
+            $this->assertContains('WEBHOOK:200', $results);
+
+            $freshBooking = Booking::query()->findOrFail($bookingId);
+            $freshPayment = Payment::query()->where('booking_id', $bookingId)->firstOrFail();
+            $this->assertContains($freshBooking->status, [BookingStatus::Cancelled, BookingStatus::PendingStaffApproval]);
+            $operations = RefundOperation::query()->where('payment_id', $paymentId)->get();
+            $this->assertLessThanOrEqual(1, $operations->count());
+            if ($freshBooking->status === BookingStatus::Cancelled) {
+                $this->assertContains($freshPayment->status, [PaymentStatus::Paid, PaymentStatus::Refunded]);
+                $this->assertCount(1, $operations);
+                $this->assertSame(RefundOperationSource::LatePaymentCancellation, $operations->first()->source);
+                $this->assertNotNull($operations->first()->recovery_eligible_at);
+                $this->assertSame(RefundOperationStatus::Succeeded, $operations->first()->status);
+                $this->assertSame(PaymentStatus::Refunded, $freshPayment->status);
+            } else {
+                $this->assertSame(PaymentStatus::Paid, $freshPayment->status);
+                $this->assertCount(0, $operations);
+            }
+            $this->assertSame(1, PaymentTransaction::query()->where('payment_id', $paymentId)->where('type', 'payment')->count());
+        } finally {
+            foreach ($workers as $worker) {
+                if (is_resource($worker['process']) && proc_get_status($worker['process'])['running']) {
+                    proc_terminate($worker['process']);
+                }
+                foreach (['stdin', 'stdout', 'stderr'] as $pipe) {
+                    if (isset($worker[$pipe]) && is_resource($worker[$pipe])) {
+                        fclose($worker[$pipe]);
+                    }
+                }
+                if (is_resource($worker['process'])) {
+                    proc_close($worker['process']);
+                }
+            }
+            $connection = DB::connection('mysql');
+            $connection->beginTransaction();
+            $connection->table('webhook_logs')->where('event_id', $eventId)->delete();
+            $connection->table('payment_transactions')->where('payment_id', $paymentId)->delete();
+            $connection->table('refund_operations')->where('payment_id', $paymentId)->delete();
+            $connection->table('payments')->where('id', $paymentId)->delete();
+            $spaceId = $connection->table('bookings')->where('id', $bookingId)->value('space_id');
+            $connection->table('bookings')->where('id', $bookingId)->delete();
+            $connection->table('spaces')->where('id', $spaceId)->delete();
+            $connection->table('users')->where('id', $customerId)->delete();
+            $connection->commit();
+        }
+    }
+
+    public function test_refund_webhook_on_independent_connection_during_reconciliation_is_idempotent(): void
+    {
+        [$payment, , $operation] = $this->makeProcessingRefundOperation();
+        $bookingId = (int) $payment->booking_id;
+        $paymentId = (int) $payment->id;
+        $operationId = (int) $operation->id;
+        $eventId = 'evt_refund_during_reconcile_'.$operationId;
+        $candidate = $this->stripeRefundCandidate($operation, $payment, 're_concurrent_'.$operationId, 'succeeded');
+
+        DB::connection('mysql')->commit();
+        $this->transactionStarted = false;
+        config(['database.connections.mysql_webhook' => config('database.connections.mysql')]);
+        DB::purge('mysql_webhook');
+        $this->assertSame('room_booking_refund_test', DB::connection('mysql_webhook')->selectOne('SELECT DATABASE() AS db')->db);
+        config(['services.stripe.webhook_secret' => 'whsec_concurrent_test_fixture']);
+        $this->mockRedisReconciliationLock($operationId, true);
+        $lookupCalls = 0;
+
+        $this->fakeStripeRefundLookup(
+            fn () => throw new RuntimeException('Known Refund ID retrieval is not expected in this scenario.'),
+            function (string $paymentIntentId) use ($payment, $candidate, $eventId, &$lookupCalls): array {
+                $lookupCalls++;
+                $this->assertSame($payment->payment_intent_id, $paymentIntentId);
+                $event = $this->refundWebhookPayload($eventId, 'refund.updated', $candidate);
+                $request = $this->signedRefundWebhookRequest($event, 'whsec_concurrent_test_fixture');
+
+                DB::setDefaultConnection('mysql_webhook');
+                try {
+                    $response = app(StripeWebhookService::class)->handle($request);
+                    $this->assertSame(200, $response->getStatusCode());
+                } finally {
+                    DB::setDefaultConnection('mysql');
+                }
+
+                return [$candidate];
+            },
+        );
+
+        try {
+            $result = app(RefundReconciliationService::class)->reconcile($operation);
+
+            $this->assertSame(1, $lookupCalls);
+            $this->assertSame(RefundOperationStatus::Succeeded, $result->status);
+            $this->assertSame(PaymentStatus::Refunded, $payment->fresh()->status);
+            $this->assertSame(BookingStatus::Cancelled, Booking::query()->findOrFail($bookingId)->status);
+            $this->assertSame(1, PaymentTransaction::query()->where('refund_operation_id', $operationId)->count());
+            $this->assertSame(1, DB::table('webhook_logs')->where('event_id', $eventId)->whereNotNull('processed_at')->count());
+        } finally {
+            DB::setDefaultConnection('mysql');
+            $connection = DB::connection('mysql');
+            $connection->table('webhook_logs')->where('event_id', $eventId)->delete();
+            $connection->table('payment_transactions')->where('payment_id', $paymentId)->delete();
+            $connection->table('refund_operations')->where('id', $operationId)->delete();
+            $connection->table('payments')->where('id', $paymentId)->delete();
+            $spaceId = $connection->table('bookings')->where('id', $bookingId)->value('space_id');
+            $customerId = $connection->table('bookings')->where('id', $bookingId)->value('user_id');
+            $connection->table('bookings')->where('id', $bookingId)->delete();
+            $connection->table('spaces')->where('id', $spaceId)->delete();
+            $connection->table('users')->where('id', $customerId)->delete();
+            DB::disconnect('mysql_webhook');
+        }
+    }
+
+    public function test_independent_mysql_workers_can_claim_an_operation_only_once(): void
+    {
+        if (! function_exists('proc_open')) {
+            $this->fail('proc_open is unavailable; the independent-worker claim test cannot run.');
+        }
+
+        [$payment, $requester] = $this->makePaidPayment();
+        $operation = app(RefundOperationService::class)->reserve(
+            $payment,
+            RefundOperationSource::CustomerCancel,
+            $requester,
+            'concurrent-submit-'.$payment->id,
+        );
+        $operationId = (int) $operation->id;
+        $requesterId = (int) $requester->id;
+
+        DB::connection('mysql')->commit();
+        $this->transactionStarted = false;
+        $connection = DB::connection('mysql');
+        $workers = [];
+
+        try {
+            $workers[] = $this->startSubmissionWorker($operationId);
+            $workers[] = $this->startSubmissionWorker($operationId);
+            foreach ($workers as $worker) {
+                stream_set_timeout($worker['stderr'], 10);
+                $this->assertSame('READY', trim((string) fgets($worker['stderr'])));
+            }
+
+            foreach ($workers as $worker) {
+                fwrite($worker['stdin'], "GO\n");
+                fflush($worker['stdin']);
+            }
+
+            $results = [];
+            foreach ($workers as $worker) {
+                $results[] = trim((string) fgets($worker['stderr']));
+            }
+
+            $this->assertSame(1, count(array_filter($results, static fn (string $result) => $result === 'CLAIMED')));
+            $this->assertSame(1, count(array_filter($results, static fn (string $result) => $result === 'NOT_CLAIMED')));
+            $stored = RefundOperation::query()->findOrFail($operationId);
+            $this->assertSame(RefundOperationStatus::Processing, $stored->status);
+            $this->assertSame(1, $stored->attempt_count);
+            $this->assertNotNull($stored->submission_started_at);
+        } finally {
+            foreach ($workers as $worker) {
+                if (is_resource($worker['process']) && proc_get_status($worker['process'])['running']) {
+                    proc_terminate($worker['process']);
+                }
+                foreach (['stdin', 'stdout', 'stderr'] as $pipe) {
+                    if (isset($worker[$pipe]) && is_resource($worker[$pipe])) {
+                        fclose($worker[$pipe]);
+                    }
+                }
+                if (is_resource($worker['process'])) {
+                    proc_close($worker['process']);
+                }
+            }
+
+            $connection->beginTransaction();
+            $connection->table('payment_transactions')->where('payment_id', $payment->id)->delete();
+            $connection->table('refund_operations')->where('payment_id', $payment->id)->delete();
+            $connection->table('payments')->where('id', $payment->id)->delete();
+            $bookingId = $connection->table('bookings')->where('id', $payment->booking_id)->value('id');
+            $spaceId = $connection->table('bookings')->where('id', $bookingId)->value('space_id');
+            $connection->table('bookings')->where('id', $bookingId)->delete();
+            $connection->table('spaces')->where('id', $spaceId)->delete();
+            $connection->table('users')->where('id', $requesterId)->delete();
+            $connection->commit();
+        }
+    }
+
     public function test_pending_stripe_refund_is_not_treated_as_success(): void
     {
         [$payment, $customer] = $this->makePaidPayment();
@@ -849,6 +1479,14 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
     public function test_reconciliation_command_scans_only_active_provider_outcomes(): void
     {
         [, , $target] = $this->makeProcessingRefundOperation();
+        [$legacyPayment, $legacyRequester] = $this->makePaidPayment();
+        $legacyRequested = app(RefundOperationService::class)->reserve(
+            $legacyPayment,
+            RefundOperationSource::CustomerCancel,
+            $legacyRequester,
+            'command-legacy-'.$legacyPayment->id,
+        );
+        $legacyRequested->forceFill(['recovery_eligible_at' => null])->save();
         $seen = [];
         $this->mock(RefundReconciliationService::class)
             ->shouldReceive('reconcile')
@@ -863,6 +1501,7 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
 
         $this->assertSame(0, $exitCode);
         $this->assertContains((int) $target->id, $seen);
+        $this->assertContains((int) $legacyRequested->id, $seen, 'Legacy requested rows must be surfaced for manual reconciliation without being resubmitted.');
         $this->assertStringContainsString('unresolved', Artisan::output());
     }
 
@@ -1367,21 +2006,30 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
             // still requiring an observed InnoDB LOCK WAIT before claiming success.
             $deadline = microtime(true) + 15;
             do {
+                // MySQL 8.4 can keep trx_state=RUNNING while the process is
+                // blocked at SELECT ... FOR UPDATE. data_lock_waits is the
+                // authoritative row-lock wait source for this assertion.
                 $waiter = $connection->selectOne(
-                    "SELECT trx_mysql_thread_id AS connection_id FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT' AND trx_mysql_thread_id = ?",
+                    'SELECT requested.PROCESSLIST_ID AS connection_id
+                     FROM performance_schema.data_lock_waits AS waits
+                     JOIN performance_schema.threads AS requested
+                       ON requested.THREAD_ID = waits.REQUESTING_THREAD_ID
+                     WHERE requested.PROCESSLIST_ID = ?',
                     [$contenderConnectionId],
                 );
                 $holderState = $connection->selectOne(
                     'SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?',
                     [$holderConnectionId],
                 )?->trx_state;
-                $contenderState = $connection->selectOne(
-                    'SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?',
-                    [$contenderConnectionId],
-                )?->trx_state;
+                $contenderState = $waiter
+                    ? 'LOCK WAIT'
+                    : $connection->selectOne(
+                        'SELECT trx_state FROM information_schema.innodb_trx WHERE trx_mysql_thread_id = ?',
+                        [$contenderConnectionId],
+                    )?->trx_state;
                 $contenderStillRunning = proc_get_status($workers['contender']['process'])['running'];
                 $contenderProcessState = $connection->selectOne(
-                    'SELECT COMMAND AS command_name, STATE AS process_state FROM information_schema.PROCESSLIST WHERE ID = ?',
+                    'SELECT COMMAND AS command_name, STATE AS process_state, INFO AS process_info FROM information_schema.PROCESSLIST WHERE ID = ?',
                     [$contenderConnectionId],
                 );
 
@@ -1393,7 +2041,7 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
                 usleep(50_000);
             } while (microtime(true) < $deadline);
 
-            $this->assertTrue($waiterObserved, 'MySQL lock wait was not observed (holder='.$holderState.', contender='.$contenderState.', process='.($contenderProcessState->command_name ?? 'missing').'/'.($contenderProcessState->process_state ?? 'none').', contender_running='.($contenderStillRunning ? 'yes' : 'no').').');
+            $this->assertTrue($waiterObserved, 'MySQL lock wait was not observed (holder='.$holderState.', contender='.$contenderState.', process='.($contenderProcessState->command_name ?? 'missing').'/'.($contenderProcessState->process_state ?? 'none').', info='.substr((string) ($contenderProcessState->process_info ?? ''), 0, 240).', contender_running='.($contenderStillRunning ? 'yes' : 'no').').');
             $this->assertNotSame($holderConnectionId, $contenderConnectionId);
             $this->assertSame('RUNNING', $holderState, 'The holder connection must retain its open locking transaction.');
             $this->assertSame('LOCK WAIT', $contenderState, 'The contender connection must be waiting on the MySQL lock.');
@@ -1450,7 +2098,7 @@ require $projectRoot.'/vendor/autoload.php';
 $app = require $projectRoot.'/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 if ($app->configurationIsCached()) { fwrite(STDERR, "CONFIG_CACHED\n"); exit(20); }
-config(['database.default'=>'mysql','database.connections.mysql.driver'=>'mysql','database.connections.mysql.host'=>'127.0.0.1','database.connections.mysql.database'=>'room_booking_refund_test','database.connections.mysql.url'=>null]);
+config(['database.default'=>'mysql','database.connections.mysql.driver'=>'mysql','database.connections.mysql.host'=>'localhost','database.connections.mysql.database'=>'room_booking_refund_test','database.connections.mysql.url'=>null]);
 Illuminate\Support\Facades\DB::purge('mysql');
 $db=Illuminate\Support\Facades\DB::connection('mysql');
 if ($db->selectOne('SELECT DATABASE() AS db')->db !== 'room_booking_refund_test') { fwrite(STDERR, "DB_MISMATCH\n"); exit(21); }
@@ -1460,6 +2108,10 @@ $source = App\Enums\RefundOperationSource::from(__SOURCE__);
 if ($role === 'holder') {
     fgets(STDIN);
     $db->beginTransaction();
+    $bookingId=App\Models\Payment::query()->whereKey(__PAYMENT_ID__)->value('booking_id');
+    $spaceId=App\Models\Booking::query()->whereKey($bookingId)->value('space_id');
+    App\Models\Space::query()->lockForUpdate()->findOrFail($spaceId);
+    App\Models\Booking::query()->lockForUpdate()->findOrFail($bookingId);
     App\Models\Payment::query()->lockForUpdate()->findOrFail(__PAYMENT_ID__);
     fwrite(STDERR, "HOLDING:".$db->selectOne('SELECT CONNECTION_ID() AS id')->id."\n"); fflush(STDERR);
     fgets(STDIN);
@@ -1507,6 +2159,42 @@ PHP;
         ];
     }
 
+    private function startSubmissionWorker(int $operationId): array
+    {
+        $workerCode = <<<'PHP'
+$projectRoot = __PROJECT_ROOT__;
+require $projectRoot.'/vendor/autoload.php';
+$app = require $projectRoot.'/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+if ($app->configurationIsCached()) { fwrite(STDERR, "CONFIG_CACHED\n"); exit(20); }
+config(['database.default'=>'mysql','database.connections.mysql.driver'=>'mysql','database.connections.mysql.host'=>'localhost','database.connections.mysql.database'=>'room_booking_refund_test','database.connections.mysql.url'=>null]);
+Illuminate\Support\Facades\DB::purge('mysql');
+$db=Illuminate\Support\Facades\DB::connection('mysql');
+if ($db->selectOne('SELECT DATABASE() AS db')->db !== 'room_booking_refund_test') { fwrite(STDERR, "DB_MISMATCH\n"); exit(21); }
+fwrite(STDERR, "READY\n"); fflush(STDERR);
+fgets(STDIN);
+try {
+    $claimed=(new App\Services\RefundOperationService())->beginSubmission(__OPERATION_ID__);
+    fwrite(STDERR, $claimed === null ? "NOT_CLAIMED\n" : "CLAIMED\n"); fflush(STDERR);
+} catch (Throwable $exception) {
+    fwrite(STDERR, "WORKER_ERROR:".$exception::class."\n"); exit(22);
+}
+PHP;
+        $workerCode = str_replace(
+            ['__PROJECT_ROOT__', '__OPERATION_ID__'],
+            [var_export(dirname(__DIR__, 2), true), (string) $operationId],
+            $workerCode,
+        );
+        $descriptors = [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']];
+        $process = proc_open([PHP_BINARY, '-r', $workerCode], $descriptors, $pipes, dirname(__DIR__, 2));
+
+        if (! is_resource($process)) {
+            throw new RuntimeException('Unable to start an independent refund submission worker.');
+        }
+
+        return ['process' => $process, 'stdin' => $pipes[0], 'stdout' => $pipes[1], 'stderr' => $pipes[2]];
+    }
+
     private function makePendingCheckout(): array
     {
         [$payment] = $this->makePaidPayment();
@@ -1517,19 +2205,24 @@ PHP;
             'status' => PaymentStatus::Pending,
             'paid_at' => null,
         ]);
-        $booking->update(['status' => BookingStatus::PendingPayment]);
+        $booking->update([
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->addMinutes(10),
+        ]);
 
         return [$payment->fresh(), $booking->fresh()];
     }
 
-    private function checkoutCompletedEvent(Payment $payment, Booking $booking, string $eventId): object
+    private function checkoutCompletedEvent(Payment $payment, Booking $booking, string $eventId, ?int $created = null): object
     {
         return (object) [
             'id' => $eventId,
             'type' => 'checkout.session.completed',
+            'created' => $created ?? now('UTC')->timestamp,
             'data' => (object) [
                 'object' => (object) [
                     'id' => $payment->provider_reference,
+                    'created' => now('UTC')->subMinute()->timestamp,
                     'mode' => 'payment',
                     'payment_status' => 'paid',
                     'payment_intent' => 'pi_checkout_'.$payment->id,

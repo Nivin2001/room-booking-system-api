@@ -42,7 +42,7 @@ class BookingWebFlowMySqlTest extends LaravelTestCase
         config([
             'database.default' => 'mysql',
             'database.connections.mysql.driver' => 'mysql',
-            'database.connections.mysql.host' => '127.0.0.1',
+            'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
         ]);
@@ -94,7 +94,7 @@ class BookingWebFlowMySqlTest extends LaravelTestCase
             ->assertOk()
             ->assertSee('#'.$booking->id)
             ->assertSee('بانتظار الدفع')
-            ->assertSee('التأكيد يتم بعد Webhook موثوق');
+            ->assertSee('العودة من Stripe لا تؤكد الدفع؛ ننتظر Webhook موثوقًا');
     }
 
     public function test_unavailable_or_conflicting_slot_is_rejected_without_creating_booking(): void
@@ -319,6 +319,7 @@ class BookingWebFlowMySqlTest extends LaravelTestCase
             'password' => 'not-a-real-login',
             'role' => 'customer',
         ]);
+        $customer->forceFill(['email_verified_at' => now()])->save();
         $spaceId = DB::table('spaces')->insertGetId([
             'title' => 'Booking test space '.$token,
             'price_per_hour' => 12.50,

@@ -26,6 +26,7 @@ class BookingApprovalService
         protected StripeRefundService $stripeRefundService,
         protected RefundOperationService $refundOperationService,
         protected RefundOutcomeService $refundOutcomeService,
+        protected RefundSubmissionService $refundSubmissionService,
     ) {}
 
    public function approve($bookingId): Booking
@@ -39,16 +40,41 @@ class BookingApprovalService
     }
 
     try {
-        $booking = DB::transaction(function () use ($bookingId) {
+            $booking = DB::transaction(function () use ($bookingId) {
 
-            $booking = Booking::with('space')
+            [$space, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($bookingId);
+            $payment = Payment::query()
+                ->where('booking_id', $booking->id)
                 ->lockForUpdate()
-                ->findOrFail($bookingId);
+                ->first();
 
             if ($booking->status !== BookingStatus::PendingStaffApproval) {
-                throw new \Exception(
+                throw new \DomainException(
                     'Booking is not awaiting staff approval.'
                 );
+            }
+
+            if (! $payment || (int) $payment->booking_id !== (int) $booking->id
+                || $payment->status !== PaymentStatus::Paid) {
+                throw new \DomainException(
+                    'Booking approval requires a related payment in paid status.'
+                );
+            }
+
+            $overlap = Booking::query()
+                ->where('space_id', $space->id)
+                ->whereKeyNot($booking->id)
+                ->whereIn('status', [
+                    BookingStatus::PendingPayment->value,
+                    BookingStatus::PendingStaffApproval->value,
+                    BookingStatus::Confirmed->value,
+                ])
+                ->where('start_time', '<', $booking->end_time)
+                ->where('end_time', '>', $booking->start_time)
+                ->exists();
+
+            if ($overlap) {
+                throw new \DomainException('Booking cannot be approved because its time slot is no longer available.');
             }
 
             BookingStatusService::changeStatus(
@@ -61,7 +87,7 @@ class BookingApprovalService
             );
 
             return $booking->fresh();
-        });
+        }, 3);
 
         DB::afterCommit(function () use ($booking) {
             event(new BookingApproved($booking));
@@ -93,30 +119,19 @@ public function reject($bookingId, ?string $requestKey = null, ?string $reason =
     }
 
     try {
-        $snapshot = Booking::with(['space', 'payment'])->findOrFail($bookingId);
+        [$booking, $payment, $operation, $shouldSubmit] = DB::transaction(function () use ($bookingId, $staff, $requestKey) {
+            [, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($bookingId);
+            if (! $staff->can('reject', $booking)) {
+                throw new \Exception('Not authorized to reject this booking');
+            }
 
-        if (! $staff->can('reject', $snapshot)) {
-            throw new \Exception('Not authorized to reject this booking');
-        }
+            $payment = Payment::query()->where('booking_id', $booking->id)->lockForUpdate()->first();
+            if (! $payment) {
+                throw new \Exception('No payment found for this booking');
+            }
 
-        $paymentId = $snapshot->payment?->id;
-        if ($paymentId === null) {
-            throw new \Exception('No payment found for this booking');
-        }
-
-        if (! $snapshot->payment?->payment_intent_id) {
-            throw new \Exception(
-                'Payment intent is missing, refund cannot be processed'
-            );
-        }
-
-        [$booking, $payment, $operation, $shouldSubmit] = DB::transaction(function () use ($bookingId, $paymentId, $staff, $requestKey) {
-            // Match customer cancellation's lock order so both paths serialize on one payment.
-            $payment = Payment::query()->lockForUpdate()->findOrFail($paymentId);
-            $booking = Booking::with('space')->lockForUpdate()->findOrFail($bookingId);
-
-            if ((int) $payment->booking_id !== (int) $booking->id) {
-                throw new \DomainException('The booking payment relationship changed; retry the request.');
+            if (! $payment->payment_intent_id) {
+                throw new \Exception('Payment intent is missing, refund cannot be processed');
             }
 
             $operation = $this->refundOperationService->findExistingRequest(
@@ -153,12 +168,6 @@ public function reject($bookingId, ?string $requestKey = null, ?string $reason =
             }
 
             $shouldSubmit = $operation->status === RefundOperationStatus::Requested;
-            if ($shouldSubmit) {
-                $operation = $this->refundOperationService->transition(
-                    $operation,
-                    RefundOperationStatus::Processing,
-                );
-            }
 
             return [$booking, $payment, $operation, $shouldSubmit];
         }, 3);
@@ -167,26 +176,7 @@ public function reject($bookingId, ?string $requestKey = null, ?string $reason =
             return $this->withRefundOperation($booking, $operation);
         }
 
-        try {
-            $refund = $this->stripeRefundService->refund($payment, $operation);
-        } catch (\Throwable $exception) {
-            $operation = $this->refundOutcomeService->record(
-                $operation,
-                RefundOperationStatus::Unknown,
-                null,
-                class_basename($exception),
-                RefundOperationEvidence::ProviderResponse,
-            );
-
-            return $this->withRefundOperation($booking->fresh(['space', 'payment']), $operation);
-        }
-
-        $operation = $this->refundOutcomeService->recordStripeRefundObject(
-            $operation,
-            $refund,
-            RefundOperationEvidence::ProviderResponse,
-            rejectionReason: $reason,
-        );
+        $operation = $this->refundSubmissionService->submit($operation);
 
         $booking = $booking->fresh(['space', 'payment']);
         if ($operation->status === RefundOperationStatus::Succeeded) {

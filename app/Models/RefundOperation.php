@@ -21,6 +21,8 @@ class RefundOperation extends Model
         'attempt_count',
         'last_error',
         'requested_at',
+        'recovery_eligible_at',
+        'submission_started_at',
         'last_checked_at',
         'completed_at',
     ];
@@ -33,6 +35,8 @@ class RefundOperation extends Model
             'amount_minor' => 'integer',
             'attempt_count' => 'integer',
             'requested_at' => 'datetime',
+            'recovery_eligible_at' => 'datetime',
+            'submission_started_at' => 'datetime',
             'last_checked_at' => 'datetime',
             'completed_at' => 'datetime',
         ];
