@@ -27,7 +27,7 @@ class SpaceResource extends JsonResource
     return [
         'id' => $media->id,
         'url' => $media->getUrl(),
-        'download' => url("/api/media/{$media->id}/download"),
+        'download' => url("/api/v1/media/{$media->id}/download"),
     ];
 }),
         ];

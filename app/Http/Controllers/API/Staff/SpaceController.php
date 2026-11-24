@@ -6,9 +6,13 @@ use App\Http\Controllers\Controller;
 use App\Services\SpaceService;
 use App\Http\Resources\SpaceResource;
 use App\Models\Space;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Foundation\Validation\ValidatesRequests;
+use Illuminate\Database\Eloquent\Relations\Relation;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Storage;
 use Spatie\MediaLibrary\MediaCollections\Models\Media;
 
 class SpaceController extends Controller
@@ -200,18 +204,73 @@ public function uploadMultipleImages(Request $request, Space $space)
         'message' => 'Images uploaded successfully'
     ]);
 }
-  public function downloadImage($id)
+public function downloadImage($id)
 {
-    $media = Media::findOrFail($id);
+    $media = Media::query()->findOrFail($id);
+    $modelClass = Relation::getMorphedModel($media->model_type) ?? $media->model_type;
 
- return response()->download(
-    $media->getPath(),
-    $media->file_name,
-    [
-        'Content-Type' => $media->mime_type,
-        'Content-Disposition' => 'attachment; filename="'.$media->file_name.'"'
-    ]
-);
+    // Space images in this exact collection and disk are the only public media
+    // currently supported by the application.
+    if ($modelClass === Space::class
+        && $media->collection_name === 'images'
+        && $media->disk === 'public') {
+        Space::query()->findOrFail($media->model_id);
+
+        return $this->streamMedia($media);
+    }
+
+    // Anything else on the public disk would also be reachable through
+    // /storage when the public storage link is enabled, so fail closed.
+    if ($media->disk === 'public') {
+        abort(404);
+    }
+
+    if (! is_array(config('filesystems.disks.'.$media->disk))) {
+        abort(404);
+    }
+
+    if ($modelClass === Space::class) {
+        $space = Space::query()->findOrFail($media->model_id);
+        $this->authorize('view', $space);
+    } elseif ($modelClass === User::class) {
+        $owner = User::query()->findOrFail($media->model_id);
+        $actor = Auth::guard('sanctum')->user() ?? Auth::guard('web')->user();
+
+        abort_unless($actor && ($actor->is($owner) || $actor->role === 'admin'), 403);
+    } else {
+        // Unknown or unsupported model types are private by default.
+        abort(404);
+    }
+
+    return $this->streamMedia($media);
+}
+
+private function streamMedia(Media $media)
+{
+    // Reject malformed metadata rather than allowing a stored filename to
+    // escape the media library's per-record directory.
+    if (! is_string($media->file_name)
+        || $media->file_name === ''
+        || basename($media->file_name) !== $media->file_name
+        || in_array($media->file_name, ['.', '..'], true)) {
+        abort(404);
+    }
+
+    $disk = Storage::disk($media->disk);
+    $path = $media->getPathRelativeToRoot();
+
+    if (! $disk->exists($path)) {
+        abort(404);
+    }
+
+    $mimeType = is_string($media->mime_type)
+        && preg_match('/\A[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+\z/', $media->mime_type)
+            ? $media->mime_type
+            : 'application/octet-stream';
+
+    return $disk->download($path, basename($media->file_name), [
+        'Content-Type' => $mimeType,
+    ]);
 }
 
 

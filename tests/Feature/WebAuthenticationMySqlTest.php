@@ -8,6 +8,7 @@ use App\Models\User;
 use App\Enums\BookingStatus;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Testing\TestCase as LaravelTestCase;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -42,7 +43,7 @@ class WebAuthenticationMySqlTest extends LaravelTestCase
         config([
             'database.default' => 'mysql',
             'database.connections.mysql.driver' => 'mysql',
-            'database.connections.mysql.host' => '127.0.0.1',
+            'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
             'session.driver' => 'array',
@@ -89,15 +90,16 @@ class WebAuthenticationMySqlTest extends LaravelTestCase
         ]);
 
         $user = User::query()->where('email', $email)->firstOrFail();
-        $response->assertRedirect(route('spaces.index'));
+        $response->assertRedirect(route('verification.notice'));
         $this->assertSame('customer', $user->role);
+        $this->assertNull($user->email_verified_at);
         $this->assertAuthenticatedAs($user, 'web');
         $this->assertTrue(Hash::check('VerySecure123!', $user->password));
     }
 
     public function test_valid_login_uses_web_guard_and_returns_to_safe_intended_path(): void
     {
-        $user = $this->makeUser('customer');
+        $user = $this->makeUser('customer', verified: true);
         $intended = route('spaces.bookings.create', ['space' => 12], false);
 
         $this->get($intended)->assertRedirect(route('login'));
@@ -176,7 +178,7 @@ class WebAuthenticationMySqlTest extends LaravelTestCase
 
     public function test_customer_login_defaults_to_customer_bookings_dashboard(): void
     {
-        $customer = $this->makeUser('customer');
+        $customer = $this->makeUser('customer', verified: true);
 
         $this->post(route('login.store'), [
             'email' => $customer->email,
@@ -215,7 +217,7 @@ class WebAuthenticationMySqlTest extends LaravelTestCase
 
     public function test_external_intended_redirect_is_rejected(): void
     {
-        $user = $this->makeUser('customer');
+        $user = $this->makeUser('customer', verified: true);
 
         $this->withSession(['url.intended' => 'https://attacker.example/path'])
             ->post(route('login.store'), [
@@ -242,16 +244,127 @@ class WebAuthenticationMySqlTest extends LaravelTestCase
             ->assertSessionHasErrors(['email' => 'تم تجاوز عدد المحاولات المسموح. انتظر قليلًا ثم حاول مجددًا.']);
     }
 
-    private function makeUser(string $role): User
+    public function test_login_has_an_independent_per_ip_limit_across_different_emails(): void
+    {
+        $previousTestNow = Carbon::getTestNow();
+        Carbon::setTestNow(Carbon::now());
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.45']);
+
+        try {
+            for ($attempt = 1; $attempt <= 30; $attempt++) {
+                $this->post(route('login.store'), [
+                    'email' => 'ip-limit-'.$attempt.'@example.test',
+                    'password' => 'WrongPassword123!',
+                ])->assertSessionHasErrors('email');
+            }
+
+            $this->post(route('login.store'), [
+                'email' => 'another-email@example.test',
+                'password' => 'WrongPassword123!',
+            ])->assertRedirect(route('login'))
+                ->assertHeader('Retry-After');
+        } finally {
+            Carbon::setTestNow($previousTestNow);
+        }
+    }
+
+    public function test_login_email_limit_is_case_insensitive_and_does_not_block_another_account(): void
+    {
+        $email = 'case-limit-'.bin2hex(random_bytes(6)).'@example.test';
+
+        for ($attempt = 1; $attempt <= 20; $attempt++) {
+            $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.'.(50 + ($attempt % 100))])
+                ->post(route('login.store'), [
+                    'email' => $attempt % 2 === 0 ? strtoupper($email) : $email,
+                    'password' => 'WrongPassword123!',
+                ])->assertSessionHasErrors('email');
+        }
+
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.201'])
+            ->post(route('login.store'), [
+                'email' => strtoupper($email),
+                'password' => 'WrongPassword123!',
+            ])->assertRedirect(route('login'))
+            ->assertHeader('Retry-After');
+
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.202'])
+            ->post(route('login.store'), [
+                'email' => 'unrelated-'.bin2hex(random_bytes(6)).'@example.test',
+                'password' => 'WrongPassword123!',
+            ])->assertSessionHasErrors('email');
+    }
+
+    public function test_registration_has_an_independent_per_ip_limit_across_different_emails(): void
+    {
+        $this->withServerVariables(['REMOTE_ADDR' => '198.51.100.46']);
+
+        for ($attempt = 1; $attempt <= 10; $attempt++) {
+            $this->post(route('register.store'), [
+                'name' => 'Invalid registration',
+                'email' => 'registration-ip-'.$attempt.'@example.test',
+                'password' => 'short',
+                'password_confirmation' => 'short',
+            ])->assertSessionHasErrors('password');
+        }
+
+        $this->post(route('register.store'), [
+            'name' => 'Another invalid registration',
+            'email' => 'registration-ip-another@example.test',
+            'password' => 'short',
+            'password_confirmation' => 'short',
+        ])->assertRedirect(route('register'))
+            ->assertHeader('Retry-After');
+    }
+
+    public function test_registration_email_limit_normalizes_case_and_isolated_from_other_emails(): void
+    {
+        $email = 'register-case-'.bin2hex(random_bytes(6)).'@example.test';
+
+        for ($attempt = 1; $attempt <= 20; $attempt++) {
+            $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.'.(20 + ($attempt % 100))])
+                ->post(route('register.store'), [
+                    'name' => 'Invalid registration',
+                    'email' => $attempt % 2 === 0 ? strtoupper($email) : $email,
+                    'password' => 'short',
+                    'password_confirmation' => 'short',
+                ])->assertSessionHasErrors('password');
+        }
+
+        $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.220'])
+            ->post(route('register.store'), [
+                'name' => 'Invalid registration',
+                'email' => strtoupper($email),
+                'password' => 'short',
+                'password_confirmation' => 'short',
+            ])->assertRedirect(route('register'))
+            ->assertHeader('Retry-After');
+
+        $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.221'])
+            ->post(route('register.store'), [
+                'name' => 'Invalid registration',
+                'email' => 'unrelated-'.bin2hex(random_bytes(6)).'@example.test',
+                'password' => 'short',
+                'password_confirmation' => 'short',
+            ])->assertSessionHasErrors('password');
+    }
+
+
+    private function makeUser(string $role, bool $verified = false): User
     {
         $token = bin2hex(random_bytes(8));
 
-        return User::query()->create([
+        $user = User::query()->create([
             'name' => 'Web auth '.$role.' '.$token,
             'email' => 'web-auth-'.$token.'@example.test',
             'password' => Hash::make('VerySecure123!'),
             'role' => $role,
         ]);
+
+        if ($verified) {
+            $user->forceFill(['email_verified_at' => now()])->save();
+        }
+
+        return $user->fresh();
     }
 
     private function makeSpace(User $creator): Space

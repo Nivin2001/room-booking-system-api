@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Web;
 
 use App\Http\Controllers\Controller;
+use Illuminate\Auth\Events\Registered;
 use App\Models\User;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
@@ -53,6 +54,10 @@ class WebAuthController extends Controller
 
         $request->session()->regenerate();
 
+        if ($user->role === 'customer' && ! $user->hasVerifiedEmail()) {
+            return redirect()->route('verification.notice');
+        }
+
         return $this->redirectToSafeIntendedUrl($request, $user, $this->dashboardRouteFor($user));
     }
 
@@ -96,8 +101,9 @@ class WebAuthController extends Controller
 
         Auth::guard('web')->login($user);
         $request->session()->regenerate();
+        event(new Registered($user));
 
-        return $this->redirectToSafeIntendedUrl($request, $user, 'spaces.index');
+        return redirect()->route('verification.notice');
     }
 
     public function logout(Request $request)

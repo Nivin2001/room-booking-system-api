@@ -3,13 +3,13 @@
 @section('title', 'إنشاء حساب عميل | '.config('app.name', 'Room Booking'))
 
 @section('content')
-    <div class="row justify-content-center">
-        <div class="col-md-8 col-lg-5">
-            <section class="bg-white border rounded-4 shadow-sm p-4 p-md-5">
-                <div class="text-center mb-4">
-                    <span class="brand-mark mb-3">R</span>
-                    <h1 class="h2 fw-bold mt-3">إنشاء حساب عميل</h1>
-                    <p class="text-secondary mb-0">أنشئ حسابك لتتمكن من حجز المساحات.</p>
+    <div class="auth-wrap">
+            <section class="auth-card">
+                <div class="auth-brand mb-4">
+                    <span class="brand-mark">R</span>
+                    <p class="section-kicker mt-3 mb-1">خطوة بسيطة للبدء</p>
+                    <h1 class="h2 fw-bold mt-1 mb-2">إنشاء حساب عميل</h1>
+                    <p class="auth-side-note mb-0">أنشئ حسابك لتكتشف المساحات وتدير حجوزاتك بسهولة.</p>
                 </div>
 
                 @if ($errors->any())
@@ -42,6 +42,5 @@
 
                 <p class="text-center text-secondary mt-4 mb-0">لديك حساب بالفعل؟ <a class="text-brand fw-semibold" href="{{ route('login') }}">سجّل الدخول</a></p>
             </section>
-        </div>
     </div>
 @endsection

@@ -3,17 +3,20 @@
 @section('title', 'تسجيل الدخول | '.config('app.name', 'Room Booking'))
 
 @section('content')
-    <div class="row justify-content-center">
-        <div class="col-md-8 col-lg-5">
-            <section class="bg-white border rounded-4 shadow-sm p-4 p-md-5">
-                <div class="text-center mb-4">
-                    <span class="brand-mark mb-3">R</span>
-                    <h1 class="h2 fw-bold mt-3">مرحبًا بعودتك</h1>
-                    <p class="text-secondary mb-0">سجّل الدخول بحسابك للمتابعة إلى المساحات والصفحات المصرح بها.</p>
+    <div class="auth-wrap">
+            <section class="auth-card">
+                <div class="auth-brand mb-4">
+                    <span class="brand-mark">R</span>
+                    <p class="section-kicker mt-3 mb-1">مساحتك تبدأ من هنا</p>
+                    <h1 class="h2 fw-bold mt-1 mb-2">مرحبًا بعودتك</h1>
+                    <p class="auth-side-note mb-0">سجّل الدخول لمتابعة حجوزاتك واستكشاف المساحات.</p>
                 </div>
 
                 @if ($errors->any())
                     <div class="alert alert-danger" role="alert"><ul class="mb-0">@foreach ($errors->all() as $error)<li>{{ $error }}</li>@endforeach</ul></div>
+                @endif
+                @if (session('status'))
+                    <div class="alert alert-success" role="status">{{ session('status') }}</div>
                 @endif
 
                 <form method="POST" action="{{ route('login.store') }}" novalidate>
@@ -28,6 +31,7 @@
                         <input id="password" name="password" type="password" autocomplete="current-password" class="form-control @error('password') is-invalid @enderror" required>
                         @error('password')<div class="invalid-feedback">{{ $message }}</div>@enderror
                     </div>
+                    <div class="text-end mb-3"><a href="{{ route('password.request') }}">نسيت كلمة المرور؟</a></div>
                     <div class="form-check mb-4">
                         <input id="remember" name="remember" type="checkbox" value="1" class="form-check-input">
                         <label for="remember" class="form-check-label">تذكرني على هذا الجهاز</label>
@@ -37,6 +41,5 @@
 
                 <p class="text-center text-secondary mt-4 mb-0">ليس لديك حساب؟ <a class="text-brand fw-semibold" href="{{ route('register') }}">أنشئ حساب عميل</a></p>
             </section>
-        </div>
     </div>
 @endsection

@@ -3,8 +3,13 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
+use Illuminate\Auth\Events\Registered;
 use App\Models\User;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Laravel\Sanctum\PersonalAccessToken;
+use Laravel\Sanctum\TransientToken;
 
 class AuthController extends Controller
 {
@@ -12,18 +17,45 @@ class AuthController extends Controller
 
       public function register(Request $request)
 {
-    $request->validate([
-        'name' => 'required|string',
-        'email' => 'required|email|unique:users',
-        'password' => 'required|min:6'
+    $validated = $request->validate([
+        'name' => ['required', 'string', 'max:255'],
+        'email' => ['required', 'string', 'email', 'max:255', 'unique:users,email'],
+        'password' => ['required', 'string', 'min:8', 'max:255'],
+    ], [
+        'email.unique' => 'تعذر إنشاء الحساب بهذه البيانات. تحقق منها وحاول مجددًا.',
     ]);
 
-    $user = User::create([
-        'name' => $request->name,
-        'email' => $request->email,
-        'password' => bcrypt($request->password),
-        'role' => 'customer' 
-    ]);
+    try {
+        $user = User::create([
+            'name' => $validated['name'],
+            'email' => $validated['email'],
+            'password' => bcrypt($validated['password']),
+            'role' => 'customer',
+        ]);
+    } catch (QueryException $exception) {
+        // A concurrent registration can win after validation. Keep that
+        // response indistinguishable from the normal duplicate-email error.
+        $sqlState = (string) $exception->getCode();
+        $driverCode = $exception->errorInfo[1] ?? null;
+        $isDuplicateEmail = $sqlState === '23505'
+            || ($sqlState === '23000' && (int) $driverCode === 1062)
+            || ($sqlState === '23000'
+                && (int) $driverCode === 19
+                && str_contains($exception->getMessage(), 'users.email'));
+
+        if ($isDuplicateEmail) {
+            return response()->json([
+                'message' => 'The given data was invalid.',
+                'errors' => [
+                    'email' => ['تعذر إنشاء الحساب بهذه البيانات. تحقق منها وحاول مجددًا.'],
+                ],
+            ], 422);
+        }
+
+        throw $exception;
+    }
+
+    event(new Registered($user));
 
     $token = $user->createToken('customer_token')->plainTextToken;
 
@@ -59,7 +91,19 @@ class AuthController extends Controller
 }
   public function logout(Request $request)
 {
-    $request->user()->tokens()->delete();
+    $user = $request->user();
+    $currentToken = $user?->currentAccessToken();
+
+    if ($currentToken instanceof PersonalAccessToken) {
+        $currentToken->delete();
+    } elseif ($currentToken instanceof TransientToken) {
+        Auth::guard('web')->logout();
+
+        if ($request->hasSession()) {
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+        }
+    }
 
     return response()->json([
         'message' => 'Logged out successfully'

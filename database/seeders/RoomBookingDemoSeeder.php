@@ -11,35 +11,36 @@ use App\Models\User;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
+use RuntimeException;
 
 class RoomBookingDemoSeeder extends Seeder
 {
-    /**
-     * Credentials are intentionally local-only demo accounts.
-     */
     private const USERS = [
-        ['name' => 'مدير العرض', 'email' => 'admin@room-booking.test', 'role' => 'admin', 'password' => 'DemoAdmin!2026'],
-        ['name' => 'موظف العرض', 'email' => 'staff@room-booking.test', 'role' => 'staff', 'password' => 'DemoStaff!2026'],
-        ['name' => 'عميل العرض', 'email' => 'customer@room-booking.test', 'role' => 'customer', 'password' => 'DemoCustomer!2026'],
-        ['name' => 'عميل إضافي', 'email' => 'guest@room-booking.test', 'role' => 'customer', 'password' => 'DemoGuest!2026'],
+        ['name' => 'موظف العرض', 'email' => 'staff@room-booking.test', 'role' => 'staff', 'password_env' => 'ROOM_BOOKING_DEMO_STAFF_PASSWORD'],
+        ['name' => 'عميل العرض', 'email' => 'customer@room-booking.test', 'role' => 'customer', 'password_env' => 'ROOM_BOOKING_DEMO_CUSTOMER_PASSWORD'],
+        ['name' => 'عميل إضافي', 'email' => 'guest@room-booking.test', 'role' => 'customer', 'password_env' => 'ROOM_BOOKING_DEMO_GUEST_PASSWORD'],
     ];
 
     public function run(): void
     {
         $users = [];
 
-        foreach (self::USERS as $attributes) {
+        foreach ($this->userDefinitions() as $attributes) {
             $user = User::query()->firstOrNew(['email' => $attributes['email']]);
             $isNew = ! $user->exists;
-            $user->name = $attributes['name'];
-            $user->role = $attributes['role'];
-            $user->email_verified_at ??= now();
 
             if ($isNew) {
+                $user->name = $attributes['name'];
+                $user->role = $attributes['role'];
+                $user->email_verified_at = now();
                 $user->password = Hash::make($attributes['password']);
+                $user->save();
+            } elseif ($user->role !== $attributes['role']) {
+                throw new RuntimeException('A demo account email is already assigned to a different role.');
             }
 
-            $user->save();
             $users[$attributes['email']] = $user;
         }
 
@@ -183,5 +184,59 @@ class RoomBookingDemoSeeder extends Seeder
                 ],
             );
         }
+    }
+
+    /**
+     * Passwords are supplied only through the process environment. Missing
+     * non-admin passwords are replaced with random values that are never
+     * displayed or written to source. Admin provisioning is opt-in.
+     *
+     * @return array<int, array{name: string, email: string, role: string, password: string}>
+     */
+    private function userDefinitions(): array
+    {
+        $users = array_map(function (array $user): array {
+            $password = $this->environmentValue($user['password_env']) ?? Str::random(48);
+            unset($user['password_env']);
+
+            if (Str::length($password) < 12) {
+                throw new InvalidArgumentException('Configured demo account passwords must contain at least 12 characters.');
+            }
+
+            return [...$user, 'password' => $password];
+        }, self::USERS);
+
+        $adminEmail = $this->environmentValue('ROOM_BOOKING_DEMO_ADMIN_EMAIL');
+        $adminPassword = $this->environmentValue('ROOM_BOOKING_DEMO_ADMIN_PASSWORD');
+
+        if (($adminEmail === null) !== ($adminPassword === null)) {
+            throw new InvalidArgumentException('Set both ROOM_BOOKING_DEMO_ADMIN_EMAIL and ROOM_BOOKING_DEMO_ADMIN_PASSWORD to provision a demo admin.');
+        }
+
+        if ($adminEmail !== null && $adminPassword !== null) {
+            if (! filter_var($adminEmail, FILTER_VALIDATE_EMAIL)) {
+                throw new InvalidArgumentException('ROOM_BOOKING_DEMO_ADMIN_EMAIL must be a valid email address.');
+            }
+
+            if (Str::length($adminPassword) < 16) {
+                throw new InvalidArgumentException('ROOM_BOOKING_DEMO_ADMIN_PASSWORD must contain at least 16 characters.');
+            }
+
+            $users[] = [
+                'name' => 'مدير العرض',
+                'email' => $adminEmail,
+                'role' => 'admin',
+                'password' => $adminPassword,
+            ];
+        }
+
+        return $users;
+    }
+
+    private function environmentValue(string $key): ?string
+    {
+        $value = getenv($key);
+
+        return $value === false || trim($value) === '' ? null : $value;
     }
 }

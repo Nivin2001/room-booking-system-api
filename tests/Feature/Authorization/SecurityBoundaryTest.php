@@ -5,8 +5,10 @@ namespace Tests\Feature\Authorization;
 use App\Enums\BookingStatus;
 use App\Models\Booking;
 use App\Models\Category;
+use App\Models\Payment;
 use App\Models\Space;
 use App\Models\User;
+use App\Services\BookingService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -70,6 +72,101 @@ class SecurityBoundaryTest extends TestCase
             'id' => $otherBooking->id,
             'start_time' => $originalStart,
             'end_time' => $originalEnd,
+        ]);
+    }
+
+    public function test_paid_booking_cannot_be_rescheduled_and_financial_records_remain_unchanged(): void
+    {
+        $customer = User::factory()->create(['role' => 'customer']);
+        $space = $this->spaceFor(User::factory()->create(['role' => 'staff']));
+        $start = now()->addDays(5)->setTime(10, 0);
+        $booking = $this->bookingFor($customer, $space, [
+            'status' => BookingStatus::PendingStaffApproval,
+            'start_time' => $start,
+            'end_time' => $start->copy()->addHour(),
+            'total_amount' => 125.00,
+        ]);
+        $payment = Payment::query()->create([
+            'booking_id' => $booking->id,
+            'provider' => 'stripe',
+            'status' => 'paid',
+            'amount' => 125.00,
+            'currency' => 'USD',
+            'payment_intent_id' => 'pi_paid_booking_guard',
+        ]);
+        $newStart = now()->addDays(6)->setTime(12, 0);
+
+        $this->assertFalse($customer->can('update', $booking->fresh()));
+
+        Sanctum::actingAs($customer);
+        $this->putJson("/api/v1/customer/bookings/{$booking->id}", [
+            'start_time' => $newStart->toDateTimeString(),
+            'end_time' => $newStart->copy()->addHours(2)->toDateTimeString(),
+        ])->assertForbidden();
+
+        $this->assertSame(1, Payment::query()->where('booking_id', $booking->id)->count());
+        $this->assertDatabaseHas('bookings', [
+            'id' => $booking->id,
+            'status' => BookingStatus::PendingStaffApproval->value,
+            'start_time' => $start->toDateTimeString(),
+            'end_time' => $start->copy()->addHour()->toDateTimeString(),
+            'total_amount' => '125.00',
+        ]);
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'booking_id' => $booking->id,
+            'status' => 'paid',
+            'amount' => '125.00',
+            'currency' => 'USD',
+            'payment_intent_id' => 'pi_paid_booking_guard',
+        ]);
+    }
+
+    public function test_policy_and_service_reject_a_paid_payment_even_if_booking_status_is_pending_payment(): void
+    {
+        $customer = User::factory()->create(['role' => 'customer']);
+        $space = $this->spaceFor(User::factory()->create(['role' => 'staff']));
+        $start = now()->addDays(7)->setTime(10, 0);
+        $booking = $this->bookingFor($customer, $space, [
+            'status' => BookingStatus::PendingPayment,
+            'start_time' => $start,
+            'end_time' => $start->copy()->addHour(),
+            'total_amount' => 80.00,
+        ]);
+        $payment = Payment::query()->create([
+            'booking_id' => $booking->id,
+            'provider' => 'stripe',
+            'status' => 'paid',
+            'amount' => 80.00,
+            'currency' => 'USD',
+            'payment_intent_id' => 'pi_inconsistent_paid_booking_guard',
+        ]);
+        $newStart = now()->addDays(8)->setTime(12, 0);
+
+        $this->assertFalse($customer->can('update', $booking->fresh()));
+
+        try {
+            app(BookingService::class)->updateBooking($customer, $booking->id, [
+                'start_time' => $newStart,
+                'end_time' => $newStart->copy()->addHour(),
+            ]);
+            $this->fail('The service must reject a paid payment regardless of booking status.');
+        } catch (\DomainException $exception) {
+            $this->assertSame('Cannot update a booking with a successful payment.', $exception->getMessage());
+        }
+
+        $this->assertDatabaseHas('bookings', [
+            'id' => $booking->id,
+            'status' => BookingStatus::PendingPayment->value,
+            'start_time' => $start->toDateTimeString(),
+            'end_time' => $start->copy()->addHour()->toDateTimeString(),
+            'total_amount' => '80.00',
+        ]);
+        $this->assertDatabaseHas('payments', [
+            'id' => $payment->id,
+            'status' => 'paid',
+            'amount' => '80.00',
+            'payment_intent_id' => 'pi_inconsistent_paid_booking_guard',
         ]);
     }
 

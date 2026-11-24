@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\Web\WebAuthController;
+use App\Http\Controllers\Web\EmailVerificationController;
 use App\Http\Controllers\Web\SpacePageController;
 use App\Http\Controllers\Web\BookingPageController;
 use App\Http\Controllers\Web\MyBookingsPageController;
@@ -18,22 +19,40 @@ Route::middleware('guest:web')->group(function () {
     Route::post('/login', [WebAuthController::class, 'login'])->middleware(WebAuthRateLimit::class)->name('login.store');
     Route::get('/register', [WebAuthController::class, 'showRegister'])->name('register');
     Route::post('/register', [WebAuthController::class, 'register'])->middleware(WebAuthRateLimit::class)->name('register.store');
+    Route::get('/forgot-password', [\App\Http\Controllers\Web\PasswordManagementController::class, 'showForgotPasswordForm'])->name('password.request');
+    Route::post('/forgot-password', [\App\Http\Controllers\Web\PasswordManagementController::class, 'sendResetLink'])->middleware('throttle:password-forgot')->name('password.email');
+    Route::get('/reset-password/{token}', [\App\Http\Controllers\Web\PasswordManagementController::class, 'showResetForm'])->name('password.reset');
+    Route::post('/reset-password', [\App\Http\Controllers\Web\PasswordManagementController::class, 'resetPassword'])->middleware('throttle:password-reset')->name('password.update');
 });
 
-Route::middleware('auth:web')->group(function () {
+Route::get('/email/verify/{id}/{hash}', [EmailVerificationController::class, 'verify'])
+    ->middleware(['signed', 'throttle:6,1'])
+    ->name('verification.verify');
+
+Route::middleware(['auth:web', 'auth.session', 'role:customer'])->group(function () {
+    Route::get('/email/verify', [EmailVerificationController::class, 'notice'])->name('verification.notice');
+    Route::post('/email/verification-notification', [EmailVerificationController::class, 'resend'])
+        ->middleware('throttle:verification-resend')
+        ->name('verification.send');
+});
+
+Route::middleware(['auth:web', 'auth.session'])->group(function () {
     Route::post('/logout', [WebAuthController::class, 'logout'])->name('logout');
+    Route::get('/change-password', [\App\Http\Controllers\Web\PasswordManagementController::class, 'showChangePasswordForm'])->name('password.change');
+    Route::put('/change-password', [\App\Http\Controllers\Web\PasswordManagementController::class, 'changePassword'])->middleware('throttle:password-change')->name('password.change.update');
     Route::get('/my-bookings', [MyBookingsPageController::class, 'index'])->name('customer.bookings.index');
     Route::get('/my-bookings/{booking}', [MyBookingsPageController::class, 'show'])->name('customer.bookings.show');
     Route::post('/my-bookings/{booking}/cancel', [MyBookingsPageController::class, 'cancel'])->name('customer.bookings.cancel');
-    Route::get('/spaces/{space}/book', [BookingPageController::class, 'create'])->name('spaces.bookings.create');
-    Route::post('/spaces/{space}/book', [BookingPageController::class, 'store'])->name('spaces.bookings.store');
+    Route::get('/spaces/{space}/book', [BookingPageController::class, 'create'])->middleware(['role:customer', 'verified'])->name('spaces.bookings.create');
+    Route::post('/spaces/{space}/book', [BookingPageController::class, 'store'])->middleware(['role:customer', 'verified'])->name('spaces.bookings.store');
     Route::get('/booking-confirmation/{booking}', [BookingPageController::class, 'confirmation'])->name('spaces.bookings.confirmation');
-    Route::post('/booking-confirmation/{booking}/checkout', [BookingPageController::class, 'startCheckout'])->name('spaces.bookings.checkout');
+    Route::post('/booking-confirmation/{booking}/checkout', [BookingPageController::class, 'startCheckout'])->middleware(['role:customer', 'verified'])->name('spaces.bookings.checkout');
+    Route::post('/booking-confirmation/{booking}/check-payment-status', [BookingPageController::class, 'checkPaymentStatus'])->name('spaces.bookings.check-payment-status');
     Route::get('/booking-confirmation/{booking}/payment-success', [BookingPageController::class, 'paymentSuccess'])->name('spaces.bookings.payment-success');
     Route::get('/booking-confirmation/{booking}/payment-cancelled', [BookingPageController::class, 'paymentCancelled'])->name('spaces.bookings.payment-cancelled');
 });
 
-Route::middleware(['auth:web', 'role:staff'])->prefix('staff')->name('staff.')->group(function () {
+Route::middleware(['auth:web', 'auth.session', 'role:staff'])->prefix('staff')->name('staff.')->group(function () {
     Route::get('/dashboard', [StaffDashboardPageController::class, 'index'])->name('dashboard');
     Route::get('/spaces', [StaffBookingPageController::class, 'spaces'])->name('spaces.index');
     Route::get('/bookings', [StaffBookingPageController::class, 'index'])->name('bookings.index');
@@ -42,7 +61,7 @@ Route::middleware(['auth:web', 'role:staff'])->prefix('staff')->name('staff.')->
     Route::post('/bookings/{booking}/reject', [StaffBookingPageController::class, 'reject'])->name('bookings.reject');
 });
 
-Route::middleware(['auth:web', 'role:admin'])->prefix('admin')->name('admin.')->group(function () {
+Route::middleware(['auth:web', 'auth.session', 'role:admin'])->prefix('admin')->name('admin.')->group(function () {
     Route::get('/dashboard', [AdminDashboardPageController::class, 'index'])->name('dashboard');
     Route::get('/spaces', [AdminDashboardPageController::class, 'spaces'])->name('spaces.index');
     Route::get('/spaces/create', [AdminDashboardPageController::class, 'createSpace'])->name('spaces.create');

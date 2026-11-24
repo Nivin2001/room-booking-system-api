@@ -11,15 +11,20 @@ use App\Http\Controllers\API\Customer\PaymentController;
 use App\Http\Controllers\API\Staff\BookingController as StaffBookingController;
 use App\Http\Controllers\API\Staff\SpaceController;
 use App\Http\Controllers\API\StripeWebhookController;
+use App\Http\Controllers\Web\EmailVerificationController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
 // public route
 Route::prefix('v1')->group(function () {
     // 🔓 Public
-    Route::post('login', [AuthController::class, 'login']);
-    Route::post('register', [AuthController::class, 'register']);
+    Route::post('login', [AuthController::class, 'login'])->middleware('throttle:api-login');
+    Route::post('register', [AuthController::class, 'register'])->middleware('throttle:api-register');
     Route::post('logout', [AuthController::class, 'logout'])->middleware('auth:sanctum');
+    Route::get('email/verification-status', [EmailVerificationController::class, 'status'])
+        ->middleware(['auth:sanctum', 'role:customer']);
+    Route::post('email/verification-notification', [EmailVerificationController::class, 'resend'])
+        ->middleware(['auth:sanctum', 'role:customer', 'throttle:verification-resend']);
     Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle']);
     Route::get('/payment/success', function (Request $request) {
         return response()->json([
@@ -46,7 +51,7 @@ Route::prefix('v1')->group(function () {
             Route::get('spaces/{id}/slots', [BookingController::class, 'slots']);
 
             // Bookings
-            Route::post('bookings', [BookingController::class, 'store']);
+            Route::post('bookings', [BookingController::class, 'store'])->middleware('verified');
             Route::get('bookings', [BookingController::class, 'myBookings']);
 
             // 🔥 Booking Details
@@ -59,7 +64,7 @@ Route::prefix('v1')->group(function () {
             Route::patch('bookings/{id}/cancel', [BookingController::class, 'cancelBooking']);
 
             // Payments
-            Route::post('payments/checkout', [PaymentController::class, 'checkout']);
+            Route::post('payments/checkout', [PaymentController::class, 'checkout'])->middleware('verified');
 
             // Notifications
             Route::get('notifications', [UserController::class, 'notifications']);
@@ -95,7 +100,9 @@ Route::prefix('v1')->group(function () {
         Route::delete('media/{id}', [SpaceController::class, 'deleteImage']);
         Route::post('media/{id}/set-main', [SpaceController::class, 'setMainImage']);
     });
-    Route::get('media/{id}/download', [SpaceController::class, 'downloadImage']);
+    // Public room images stay available to guests; the web middleware also
+    // starts an optional session so private media can authorize browser users.
+    Route::get('media/{id}/download', [SpaceController::class, 'downloadImage'])->middleware('web');
 
     // 👑 Admin
     // admin route protected by auth and admin middleware

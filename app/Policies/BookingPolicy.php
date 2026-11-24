@@ -27,10 +27,8 @@ class BookingPolicy
     public function update(User $user, Booking $booking): bool
     {
         return $booking->user_id === $user->id
-            && in_array($booking->status, [
-                BookingStatus::PendingPayment,
-                BookingStatus::PendingStaffApproval,
-            ], true);
+            && $booking->status === BookingStatus::PendingPayment
+            && ! ($booking->payment?->status?->hasSuccessfulCharge() ?? false);
     }
 
     public function delete(User $user, Booking $booking): bool
