@@ -84,6 +84,10 @@ class StaffBookingPageController
         try {
             $approved = $this->approvalService->approve($booking->id);
             return redirect()->route('staff.bookings.show', $approved->id)->with('auth_notice', 'تمت الموافقة على الحجز.');
+        } catch (\DomainException $exception) {
+            return back()->withErrors([
+                'booking' => 'لا يمكن الموافقة إلا على حجز بانتظار موافقة الموظف وله دفعة مرتبطة بحالة مدفوع.',
+            ]);
         } catch (\Throwable $exception) {
             return back()->withErrors(['booking' => 'تعذرت الموافقة. قد تكون حالة الحجز تغيّرت أو أنه قيد المعالجة.']);
         }

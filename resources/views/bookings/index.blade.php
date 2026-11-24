@@ -40,7 +40,7 @@
     @endif
 
     @if ($bookings->isEmpty())
-        <section class="bg-white border rounded-4 shadow-sm p-4 p-md-5 text-center">
+        <section class="empty-state">
             <div class="detail-icon mx-auto mb-3" aria-hidden="true">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg>
             </div>
@@ -57,7 +57,7 @@
                     $currency = $booking->payment?->currency ?? $booking->currency ?? 'USD';
                 @endphp
                 <div class="col-12">
-                    <article class="card border-0 shadow-sm rounded-4">
+                    <article class="card booking-card">
                         <div class="card-body p-4">
                             <div class="d-flex flex-column flex-lg-row justify-content-between gap-3">
                                 <div class="flex-grow-1">
@@ -71,7 +71,9 @@
                                         <div class="col-sm-6">حالة الحجز: <strong class="text-dark">{{ $bookingStatusLabels[$booking->status->value] ?? $booking->status->value }}</strong></div>
                                         <div class="col-sm-6">المبلغ: <strong class="text-dark">{{ number_format((float) $amount, 2) }} {{ strtoupper($currency) }}</strong></div>
                                         @if ($booking->payment)
-                                            <div class="col-sm-6">حالة الدفع: <x-status-badge :status="$booking->payment->status" kind="payment" /></div>
+                                            <div class="col-sm-6">حالة الدفع:
+                                                <x-status-badge :status="$booking->payment->status" kind="payment" />
+                                            </div>
                                         @else
                                             <div class="col-sm-6">حالة الدفع: <strong class="text-dark">لم يبدأ الدفع</strong></div>
                                         @endif
@@ -87,7 +89,7 @@
                                         </form>
                                     @endif
                                     @if (! $booking->can_start_checkout)
-                                        <x-checkout-unavailable :reason="$booking->checkout_unavailable_reason" class="align-self-center" />
+                                        <x-customer-booking-status :booking="$booking" :reason="$booking->checkout_unavailable_reason" class="align-self-center" />
                                     @endif
                                     @if (! in_array($booking->status->value, ['pending_staff_approval', 'rejected', 'cancelled', 'expired'], true))
                                         <form method="POST" action="{{ route('customer.bookings.cancel', $booking->id) }}" class="m-0" onsubmit="return confirm('تأكيد طلب إلغاء الحجز؟')">

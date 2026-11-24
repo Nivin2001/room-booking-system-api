@@ -22,7 +22,7 @@ class MyBookingsPageController
         abort_unless(Auth::guard('web')->user()?->role === 'customer', 403);
 
         $bookings = Booking::query()
-            ->with(['space', 'payment'])
+            ->with(['space', 'payment.refundOperations'])
             ->where('user_id', Auth::guard('web')->id())
             ->latest('created_at')
             ->latest('id')
@@ -51,7 +51,7 @@ class MyBookingsPageController
     public function show(int $booking)
     {
         abort_unless(Auth::guard('web')->user()?->role === 'customer', 403);
-        $booking = Booking::query()->with(['space.categories', 'payment.transactions'])
+        $booking = Booking::query()->with(['space.categories', 'payment.transactions', 'payment.refundOperations'])
             ->where('user_id', Auth::guard('web')->id())->findOrFail($booking);
         $checkoutReason = $this->stripeCheckoutService->checkoutUnavailableReason($booking);
         $booking->setAttribute('can_start_checkout', $checkoutReason === null);

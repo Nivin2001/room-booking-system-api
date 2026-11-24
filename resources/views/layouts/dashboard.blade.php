@@ -22,7 +22,6 @@
             </nav>
         </aside>
         <section class="col-lg-9 col-xl-10">
-            @if (session('auth_notice'))<div class="alert alert-success" role="status">{{ session('auth_notice') }}</div>@endif
             @if (session('payment_notice'))<div class="alert alert-info" role="status">{{ session('payment_notice') }}</div>@endif
             @if ($errors->any())
                 <div class="alert alert-danger" role="alert"><ul class="mb-0">@foreach ($errors->all() as $error)<li>{{ $error }}</li>@endforeach</ul></div>

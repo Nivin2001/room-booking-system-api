@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Enums\BookingStatus;
 use App\Enums\PaymentStatus;
+use App\Events\BookingApproved;
 use App\Models\Booking;
 use App\Models\Category;
 use App\Models\Payment;
@@ -11,6 +12,7 @@ use App\Models\PaymentTransaction;
 use App\Models\RefundOperation;
 use App\Models\Space;
 use App\Models\User;
+use App\Notifications\BookingApprovedNotification;
 use App\Services\stripe\StripeWebhookService;
 use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Foundation\Testing\TestCase as LaravelTestCase;
@@ -50,7 +52,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
         config([
             'database.default' => 'mysql',
             'database.connections.mysql.driver' => 'mysql',
-            'database.connections.mysql.host' => '127.0.0.1',
+            'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
             'session.driver' => 'array',
@@ -204,12 +206,28 @@ class DashboardWebMySqlTest extends LaravelTestCase
         $this->getJson('/api/v1/staff/spaces')
             ->assertOk()->assertJsonFragment(['id' => $space->id])->assertJsonMissing(['id' => $otherSpace->id]);
 
+        $this->flushSession();
         $this->actingAs($customer, 'web')->get(route('staff.dashboard'))->assertForbidden();
+        $this->flushSession();
         $this->actingAs($staff, 'web')->get(route('admin.dashboard'))
             ->assertForbidden()->assertSee('غير مصرح لك بالوصول إلى هذه الصفحة')->assertDontSee('Forbidden - insufficient role');
         \Laravel\Sanctum\Sanctum::actingAs($staff);
         $this->getJson('/api/v1/admin/bookings')
             ->assertForbidden()->assertJsonPath('message', 'Forbidden - insufficient role');
+    }
+
+    public function test_staff_success_flash_notice_is_rendered_once(): void
+    {
+        $staff = $this->makeUser('staff');
+        $notice = 'اختبار ظهور الإشعار مرة واحدة فقط';
+
+        $response = $this->actingAs($staff, 'web')
+            ->withSession(['auth_notice' => $notice])
+            ->get(route('staff.dashboard'))
+            ->assertOk()
+            ->assertSee($notice);
+
+        $this->assertSame(1, substr_count($response->getContent(), $notice));
     }
 
     public function test_staff_dashboard_shows_assigned_spaces_and_counts_only_their_booking_states(): void
@@ -302,6 +320,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
             'reason' => 'Not assigned',
         ])->assertNotFound();
 
+        $this->flushSession();
         $this->actingAs($assignedStaff, 'web')
             ->get(route('staff.bookings.index'))
             ->assertOk()->assertSee('#'.$booking->id);
@@ -335,6 +354,14 @@ class DashboardWebMySqlTest extends LaravelTestCase
             'currency' => 'USD',
         ]);
         $approveBooking = $this->makeBooking($customer, $space, BookingStatus::PendingStaffApproval);
+        Payment::query()->create([
+            'booking_id' => $approveBooking->id,
+            'provider' => 'stripe',
+            'payment_intent_id' => 'pi_approve_dashboard_fake',
+            'status' => PaymentStatus::Paid,
+            'amount' => 25,
+            'currency' => 'USD',
+        ]);
 
         $this->mock(\App\Services\stripe\StripeRefundService::class)
             ->shouldReceive('refund')->once()
@@ -363,6 +390,106 @@ class DashboardWebMySqlTest extends LaravelTestCase
         $this->assertSame(BookingStatus::Confirmed, $approveBooking->fresh()->status);
     }
 
+    public function test_staff_approval_requires_a_paid_payment_and_pending_approval_state(): void
+    {
+        $staff = $this->makeUser('staff');
+        $customer = $this->makeUser('customer');
+        $space = $this->makeSpace($staff);
+        Event::fake();
+        $this->actingAs($staff, 'web');
+
+        $withoutPayment = $this->makeBooking($customer, $space, BookingStatus::PendingStaffApproval);
+        $this->from(route('staff.bookings.show', $withoutPayment))
+            ->post(route('staff.bookings.approve', $withoutPayment))
+            ->assertRedirect(route('staff.bookings.show', $withoutPayment))
+            ->assertSessionHasErrors('booking');
+        $this->assertSame(BookingStatus::PendingStaffApproval, $withoutPayment->fresh()->status);
+        $this->assertSame(0, Payment::query()->where('booking_id', $withoutPayment->id)->count());
+
+        foreach ([PaymentStatus::Pending, PaymentStatus::Processing, PaymentStatus::Failed, PaymentStatus::Refunded] as $status) {
+            $booking = $this->makeBooking($customer, $space, BookingStatus::PendingStaffApproval);
+            Payment::query()->create([
+                'booking_id' => $booking->id,
+                'provider' => 'stripe',
+                'payment_intent_id' => 'pi_approval_'.$status->value.'_'.bin2hex(random_bytes(3)),
+                'status' => $status,
+                'amount' => 25,
+                'currency' => 'USD',
+            ]);
+
+            $this->from(route('staff.bookings.show', $booking))
+                ->post(route('staff.bookings.approve', $booking))
+                ->assertRedirect(route('staff.bookings.show', $booking))
+                ->assertSessionHasErrors('booking');
+            $this->assertSame(BookingStatus::PendingStaffApproval, $booking->fresh()->status);
+        }
+
+        $wrongState = $this->makeBooking($customer, $space, BookingStatus::PendingPayment);
+        Payment::query()->create([
+            'booking_id' => $wrongState->id,
+            'provider' => 'stripe',
+            'payment_intent_id' => 'pi_approval_wrong_state_'.bin2hex(random_bytes(3)),
+            'status' => PaymentStatus::Paid,
+            'amount' => 25,
+            'currency' => 'USD',
+        ]);
+        $this->from(route('staff.bookings.show', $wrongState))
+            ->post(route('staff.bookings.approve', $wrongState))
+            ->assertRedirect(route('staff.bookings.show', $wrongState))
+            ->assertSessionHasErrors('booking');
+        $this->assertSame(BookingStatus::PendingPayment, $wrongState->fresh()->status);
+
+        Event::assertNotDispatched(BookingApproved::class);
+    }
+
+    public function test_staff_cannot_approve_the_same_booking_twice(): void
+    {
+        $staff = $this->makeUser('staff');
+        $customer = $this->makeUser('customer');
+        $space = $this->makeSpace($staff);
+        $booking = $this->makeBooking($customer, $space, BookingStatus::PendingStaffApproval);
+        Payment::query()->create([
+            'booking_id' => $booking->id,
+            'provider' => 'stripe',
+            'payment_intent_id' => 'pi_approval_repeat_'.bin2hex(random_bytes(3)),
+            'status' => PaymentStatus::Paid,
+            'amount' => 25,
+            'currency' => 'USD',
+        ]);
+        Event::fake();
+        $this->actingAs($staff, 'web');
+
+        $this->post(route('staff.bookings.approve', $booking))
+            ->assertRedirect(route('staff.bookings.show', $booking));
+        $approvedAt = $booking->fresh()->approved_at;
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame($staff->id, $booking->fresh()->approved_by);
+        $this->assertNotNull($approvedAt);
+
+        $this->from(route('staff.bookings.show', $booking))
+            ->post(route('staff.bookings.approve', $booking))
+            ->assertRedirect(route('staff.bookings.show', $booking))
+            ->assertSessionHasErrors('booking');
+        $this->assertSame(BookingStatus::Confirmed, $booking->fresh()->status);
+        $this->assertSame($approvedAt->toDateTimeString(), $booking->fresh()->approved_at->toDateTimeString());
+        // The MySQL feature-test wrapper keeps an outer transaction open, so
+        // after-commit events are intentionally deferred for this test.
+        Event::assertNotDispatched(BookingApproved::class);
+    }
+
+    public function test_booking_approved_notification_keeps_legacy_time_and_exposes_explicit_times(): void
+    {
+        $customer = $this->makeUser('customer');
+        $space = $this->makeSpace($this->makeUser('staff'));
+        $booking = $this->makeBooking($customer, $space, BookingStatus::Confirmed);
+
+        $data = (new BookingApprovedNotification($booking))->toDatabase($customer);
+
+        $this->assertEquals($booking->end_time, $data['time']);
+        $this->assertEquals($booking->start_time, $data['start_time']);
+        $this->assertEquals($booking->end_time, $data['end_time']);
+    }
+
     public function test_checkout_webhook_then_staff_approval_and_rejection_follow_the_real_transition_path(): void
     {
         $staff = $this->makeUser('staff');
@@ -381,13 +508,17 @@ class DashboardWebMySqlTest extends LaravelTestCase
         $this->assertSame(1, PaymentTransaction::query()->where('stripe_event_id', $approveEvent->id)->count());
 
         $this->actingAs($customer, 'web')->post(route('staff.bookings.approve', $approveBooking))->assertForbidden();
+        $this->flushSession();
         $this->actingAs($otherStaff, 'web')->post(route('staff.bookings.approve', $approveBooking))->assertNotFound();
+        $this->flushSession();
         $this->actingAs($staff, 'web')
             ->post(route('staff.bookings.approve', $approveBooking))
             ->assertRedirect(route('staff.bookings.show', $approveBooking));
         $this->assertSame(BookingStatus::Confirmed, $approveBooking->fresh()->status);
 
         $rejectBooking = $this->makeBooking($customer, $space);
+        $rejectStart = now()->addDays(4);
+        $rejectBooking->update(['start_time' => $rejectStart, 'end_time' => $rejectStart->copy()->addHour()]);
         $rejectPayment = $this->makeStripePendingPayment($rejectBooking);
         $rejectEvent = $this->paidCheckoutEvent($rejectBooking, $rejectPayment, 'evt_test_reject_'.$rejectBooking->id);
         $this->assertSame(200, $webhooks->processEvent($rejectEvent, [])->getStatusCode());
@@ -408,14 +539,17 @@ class DashboardWebMySqlTest extends LaravelTestCase
             ]);
 
         $rejectKey = (string) \Illuminate\Support\Str::uuid();
+        $this->flushSession();
         $this->actingAs($customer, 'web')->post(route('staff.bookings.reject', $rejectBooking), [
             'idempotency_key' => $rejectKey,
             'reason' => 'Synthetic test rejection',
         ])->assertForbidden();
+        $this->flushSession();
         $this->actingAs($otherStaff, 'web')->post(route('staff.bookings.reject', $rejectBooking), [
             'idempotency_key' => (string) \Illuminate\Support\Str::uuid(),
             'reason' => 'Synthetic test rejection',
         ])->assertNotFound();
+        $this->flushSession();
         $this->actingAs($staff, 'web')->post(route('staff.bookings.reject', $rejectBooking), [
             'idempotency_key' => $rejectKey,
             'reason' => 'Synthetic test rejection',
@@ -442,6 +576,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
         $this->actingAs($customer, 'web')->get(route('customer.bookings.show', $booking))
             ->assertOk()->assertSee('تفاصيل حجزك')->assertSee('#'.$booking->id);
         $this->get(route('customer.bookings.show', $this->makeBooking($otherCustomer, $space)))->assertNotFound();
+        $this->flushSession();
         $this->actingAs($this->makeUser('admin'), 'web')->get(route('admin.bookings.show', $booking))
             ->assertOk()->assertSee('مراجعة إدارية');
     }
@@ -492,6 +627,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
             ->assertSee($spaceName)
             ->assertSee('مدفوع');
 
+        $this->flushSession();
         $this->actingAs($staff, 'web')->get(route('staff.spaces.index'))
             ->assertOk()
             ->assertSee($spaceName)
@@ -502,6 +638,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
             ->assertSee($spaceName)
             ->assertSee('مدفوع');
 
+        $this->flushSession();
         $this->actingAs($admin, 'web')->get(route('admin.spaces.index'))
             ->assertOk()
             ->assertSee($spaceName)
@@ -566,7 +703,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
 
         $this->actingAs($customer, 'web')->get(route('customer.bookings.index'))
             ->assertOk()
-            ->assertSee('انتهى موعد الحجز أو بدأ بالفعل')
+            ->assertSee('بدأ موعد الحجز، ولم يعد الدفع متاحًا لهذا الموعد.')
             ->assertDontSee('المتابعة إلى الدفع');
     }
 
@@ -574,12 +711,16 @@ class DashboardWebMySqlTest extends LaravelTestCase
     {
         $token = bin2hex(random_bytes(8));
 
-        return User::query()->create([
+        $user = User::query()->create([
             'name' => 'Dashboard '.$role.' '.$token,
             'email' => 'dashboard-'.$role.'-'.$token.'@example.test',
             'password' => Hash::make('VerySecure123!'),
             'role' => $role,
         ]);
+
+        $user->forceFill(['email_verified_at' => now()])->save();
+
+        return $user;
     }
 
     private function makeSpace(User $creator): Space
@@ -610,6 +751,7 @@ class DashboardWebMySqlTest extends LaravelTestCase
             'total_amount' => 25,
             'currency' => 'USD',
             'status' => $status,
+            'expires_at' => now()->addMinutes(10),
         ], $attributes));
     }
 
@@ -630,8 +772,10 @@ class DashboardWebMySqlTest extends LaravelTestCase
         return (object) [
             'id' => $eventId,
             'type' => 'checkout.session.completed',
+            'created' => now()->timestamp,
             'data' => (object) ['object' => (object) [
                 'id' => $payment->provider_reference,
+                'created' => now()->subSeconds(10)->timestamp,
                 'status' => 'complete',
                 'mode' => 'payment',
                 'payment_status' => 'paid',

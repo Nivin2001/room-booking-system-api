@@ -4,8 +4,11 @@ namespace Tests\Feature;
 
 use App\Enums\BookingStatus;
 use App\Enums\PaymentStatus;
+use App\Enums\RefundOperationSource;
+use App\Enums\RefundOperationStatus;
 use App\Models\Booking;
 use App\Models\Payment;
+use App\Models\RefundOperation;
 use App\Models\Space;
 use App\Models\User;
 use Illuminate\Contracts\Console\Kernel;
@@ -44,7 +47,7 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
         config([
             'database.default' => 'mysql',
             'database.connections.mysql.driver' => 'mysql',
-            'database.connections.mysql.host' => '127.0.0.1',
+            'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
             'session.driver' => 'array',
@@ -57,7 +60,7 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
             throw new RuntimeException('The active test connection is not room_booking_refund_test.');
         }
 
-        foreach (['users', 'spaces', 'bookings', 'payments'] as $table) {
+        foreach (['users', 'spaces', 'bookings', 'payments', 'refund_operations'] as $table) {
             if (! Schema::connection('mysql')->hasTable($table)) {
                 throw new RuntimeException("Required test table is missing: {$table}.");
             }
@@ -152,6 +155,106 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
             ->assertDontSee(route('spaces.bookings.checkout', $processingBooking->id))
             ->assertDontSee(route('spaces.bookings.checkout', $startedBooking->id))
             ->assertDontSee(route('spaces.bookings.checkout', $expiredBooking->id));
+    }
+
+    public function test_paid_booking_waiting_for_staff_approval_shows_paid_message_without_checkout_unavailable_copy(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::PendingStaffApproval);
+        $payment = $this->makePayment($booking, PaymentStatus::Paid);
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.index'))
+            ->assertOk()
+            ->assertSee('تم الدفع بنجاح، وحجزك بانتظار موافقة الموظف')
+            ->assertDontSee('لا يمكن بدء الدفع')
+            ->assertDontSee(route('spaces.bookings.checkout', $booking->id));
+
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
+    }
+
+    public function test_cancelled_refunded_booking_shows_success_only_after_refund_operation_succeeds(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::Cancelled);
+        $payment = $this->makePayment($booking, PaymentStatus::Refunded);
+        $this->makeRefundOperation($payment, RefundOperationStatus::Succeeded, RefundOperationSource::CustomerCancel);
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.index'))
+            ->assertOk()
+            ->assertSee('تم إلغاء الحجز واسترداد المبلغ بنجاح')
+            ->assertDontSee('لا يمكن بدء الدفع');
+
+        $this->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee('تم إلغاء الحجز واسترداد المبلغ بنجاح');
+
+        $this->get(route('spaces.bookings.confirmation', $booking->id))
+            ->assertOk()
+            ->assertSee('تم إلغاء الحجز واسترداد المبلغ بنجاح');
+
+        $this->assertSame(PaymentStatus::Refunded, $payment->fresh()->status);
+    }
+
+    public function test_rejected_refunded_booking_shows_refund_success(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::Rejected);
+        $payment = $this->makePayment($booking, PaymentStatus::Refunded);
+        $this->makeRefundOperation($payment, RefundOperationStatus::Succeeded, RefundOperationSource::StaffReject);
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee('تم رفض الحجز واسترداد المبلغ بنجاح')
+            ->assertDontSee('لا يمكن بدء الدفع');
+    }
+
+    public function test_refund_in_progress_is_not_described_as_successful(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::Cancelled);
+        $payment = $this->makePayment($booking, PaymentStatus::Refunded);
+        $this->makeRefundOperation($payment, RefundOperationStatus::Pending, RefundOperationSource::CustomerCancel);
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee('استرداد المبلغ قيد المعالجة')
+            ->assertDontSee('استرداد المبلغ بنجاح');
+    }
+
+    public function test_confirmed_paid_booking_has_a_clear_status_message_without_checkout_copy(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::Confirmed);
+        $this->makePayment($booking, PaymentStatus::Paid);
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee('تم تأكيد الحجز والدفع بنجاح')
+            ->assertDontSee('لا يمكن بدء الدفع');
+    }
+
+    public function test_cancelled_unpaid_booking_is_described_without_changing_payment_status(): void
+    {
+        [$customer, $booking] = $this->makeBooking(BookingStatus::Cancelled);
+        $payment = $this->makePayment($booking, PaymentStatus::Pending);
+        $description = 'لم يتم الدفع — أُلغي الحجز قبل الدفع';
+
+        $this->actingAs($customer, 'web')
+            ->get(route('customer.bookings.index'))
+            ->assertOk()
+            ->assertSee($description);
+
+        $this->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee($description)
+            ->assertDontSee('لا يمكن بدء الدفع');
+
+        $this->get(route('spaces.bookings.confirmation', $booking->id))
+            ->assertOk()
+            ->assertSee($description);
+
+        $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::Cancelled, $booking->fresh()->status);
     }
 
     public function test_non_customer_role_cannot_open_my_bookings(): void
@@ -251,6 +354,21 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
             'status' => $status,
             'amount' => $booking->total_amount,
             'currency' => 'usd',
+        ]);
+    }
+
+    private function makeRefundOperation(Payment $payment, RefundOperationStatus $status, RefundOperationSource $source): RefundOperation
+    {
+        return RefundOperation::query()->create([
+            'payment_id' => $payment->id,
+            'source' => $source,
+            'status' => $status,
+            'amount_minor' => (int) round((float) $payment->amount * 100),
+            'currency' => $payment->currency,
+            'idempotency_key' => 'ux-test-refund-'.Str::uuid(),
+            'stripe_refund_id' => $status === RefundOperationStatus::Succeeded ? 're_ux_'.Str::uuid() : null,
+            'requested_at' => now(),
+            'completed_at' => $status === RefundOperationStatus::Succeeded ? now() : null,
         ]);
     }
 }

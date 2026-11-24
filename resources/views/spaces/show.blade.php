@@ -13,67 +13,66 @@
 
     <div class="row g-4 g-xl-5 align-items-start">
         <div class="col-lg-7">
-            <div class="space-detail-image rounded-4 overflow-hidden shadow-sm">
-                @if ($mainImage !== '')
-                    <img src="{{ $mainImage }}" alt="صورة مساحة #{{ $space->id }}" onerror="this.remove()">
-                @else
-                    <div class="h-100 min-vh-50 d-grid place-items-center text-secondary p-5 text-center">
-                        <div>
-                            <div class="detail-icon mx-auto mb-3" aria-hidden="true">
-                                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6"/></svg>
-                            </div>
-                            <span>لا توجد صورة مضافة لهذه المساحة</span>
-                        </div>
+            <div class="space-detail-image">
+                <div class="space-detail-placeholder p-5" aria-hidden="true">
+                    <div>
+                        <span class="detail-icon mx-auto mb-3"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6"/></svg></span>
+                        <span class="d-block">لا توجد صورة مضافة لهذه المساحة</span>
                     </div>
+                </div>
+                @if ($mainImage !== '')
+                    <img src="{{ $mainImage }}" alt="صورة مساحة: {{ filled(trim((string) $space->title)) ? $space->title : 'مساحة #'.$space->id }}" onerror="this.style.display='none'">
                 @endif
             </div>
+            @if ($space->description)
+                <section class="mt-4 px-1" aria-labelledby="about-space">
+                    <p class="section-kicker mb-1">عن المساحة</p>
+                    <h2 id="about-space" class="h4 fw-bold mb-2">مكان مناسب للعمل معًا</h2>
+                    <p class="text-secondary lh-lg mb-0">{{ $space->description }}</p>
+                </section>
+            @endif
         </div>
 
         <div class="col-lg-5">
-            <span class="badge rounded-pill bg-success-subtle text-success-emphasis mb-3">متاحة</span>
-            <h1 class="display-6 fw-bold mb-3"><x-space-name :space="$space" /></h1>
-                <p class="text-secondary d-flex align-items-center gap-2 mb-4">
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg>
-                    <x-space-location :space="$space" />
-                </p>
-
-            @if ($space->description)
-                <div class="text-secondary lh-lg mb-4">{{ $space->description }}</div>
-            @endif
-
-            @if ($space->categories->isNotEmpty())
-                <div class="d-flex flex-wrap gap-2 mb-4">
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+                <span class="availability-badge position-static">متاحة للحجز</span>
+                @if ($space->categories->isNotEmpty())
                     @foreach ($space->categories as $category)
-                        <span class="badge rounded-pill text-bg-light text-brand px-3 py-2"><x-category-name :category="$category" /></span>
+                        <span class="space-tag small"><x-category-name :category="$category" /></span>
                     @endforeach
-                </div>
-            @endif
+                @endif
+            </div>
+            <h1 class="space-detail-title display-6 fw-bold mb-3"><x-space-name :space="$space" /></h1>
+            <p class="space-location d-flex align-items-center gap-2 mb-4">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="2.5"/></svg>
+                <x-space-location :space="$space" />
+            </p>
 
-            <div class="bg-white border rounded-4 p-4 shadow-sm">
-                <h2 class="h6 fw-bold mb-3">معلومات المساحة</h2>
+            <section class="detail-info-card" aria-labelledby="space-info-heading">
+                <h2 id="space-info-heading" class="h6 fw-bold mb-3">تفاصيل تساعدك على الاختيار</h2>
                 <div class="d-flex flex-column gap-3">
                     <div class="d-flex align-items-center gap-3">
-                        <span class="detail-icon" aria-hidden="true"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0M19 8a3 3 0 0 1 0 6m1 2a6 6 0 0 1 3 5"/></svg></span>
-                        <div><div class="small text-secondary">السعة</div><div class="fw-semibold">{{ $space->capacity ? $space->capacity.' أشخاص' : 'غير محددة' }}</div></div>
+                        <span class="detail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg></span>
+                        <div><div class="small text-secondary">السعة القصوى</div><div class="fw-semibold">{{ $space->capacity ? $space->capacity.' أشخاص' : 'غير محددة' }}</div></div>
                     </div>
                     <div class="d-flex align-items-center gap-3">
-                        <span class="detail-icon" aria-hidden="true"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
-                        <div><div class="small text-secondary">السعر</div><div class="fw-semibold">{{ number_format((float) $space->price_per_hour, 2) }} USD <span class="small text-secondary fw-normal">لكل ساعة</span></div></div>
+                        <span class="detail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span>
+                        <div><div class="small text-secondary">السعر لكل ساعة</div><div class="fw-semibold">{{ number_format((float) $space->price_per_hour, 2) }} {{ strtoupper($space->currency ?? 'USD') }}</div></div>
                     </div>
                     @if ($space->opening_hour || $space->closing_hour)
                         <div class="d-flex align-items-center gap-3">
-                            <span class="detail-icon" aria-hidden="true"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg></span>
-                            <div><div class="small text-secondary">ساعات التشغيل</div><div class="fw-semibold">{{ $space->opening_hour ?: '—' }} – {{ $space->closing_hour ?: '—' }}</div></div>
+                            <span class="detail-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/></svg></span>
+                            <div><div class="small text-secondary">ساعات التشغيل</div><div class="fw-semibold" dir="ltr">{{ $space->opening_hour ?: '—' }} – {{ $space->closing_hour ?: '—' }}</div></div>
                         </div>
                     @endif
                 </div>
-            </div>
+            </section>
 
-            <div class="d-grid d-sm-flex gap-2 mt-4">
-                <a href="{{ route('spaces.bookings.create', $space->id) }}" class="btn btn-brand btn-lg px-4">احجز هذه المساحة</a>
-                <a href="{{ route('spaces.index') }}" class="btn btn-outline-secondary btn-lg">جميع المساحات</a>
+            <div class="d-grid gap-2 mt-4">
+                <a href="{{ route('spaces.bookings.create', $space->id) }}" class="btn btn-brand btn-lg">تحقق من المواعيد واحجز</a>
+                <a href="{{ route('spaces.index') }}" class="btn btn-outline-secondary">العودة إلى المساحات</a>
             </div>
-            <p class="small text-secondary mt-3 mb-0">يتطلب إنشاء الحجز جلسة دخول بحساب عميل. يتم التحقق من التوفر مرة أخرى عند التأكيد.</p>
+            <p class="small text-secondary mt-3 mb-0">يتطلب إنشاء الحجز تسجيل الدخول بحساب عميل. يعيد النظام التحقق من التوفر عند التأكيد.</p>
         </div>
     </div>
 @endsection
