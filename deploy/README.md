@@ -15,14 +15,14 @@
 
 ## حالة التحقق المعروفة
 
-بحسب تحقق Windows المحلي بتاريخ 2026-11-06 بعد تحديثات Symfony: Laravel 12 وPHP 8.4، و`composer audit` أظهر صفر advisories، ونجحت 162 اختبارات مع صفر فشل واختبار واحد متخطّى و1,235 assertion. الإصدارات المقفلة ذات الصلة هي `symfony/http-foundation`, `symfony/http-kernel`, و`symfony/routing` عند `7.4.23`، و`symfony/yaml` عند `8.1.11`.
+بحسب آخر تحقق محلي بتاريخ 2026-11-24: Laravel 12، PHP 8.4، و`composer audit` أظهر صفر advisories. الإصدارات المقفلة ذات الصلة هي `symfony/http-foundation`, `symfony/http-kernel`, و`symfony/routing` عند `7.4.23`، و`symfony/yaml` عند `8.1.11`. نجحت المجموعة الكاملة بـ282 اختبارًا، دون فشل، واختبار واحد متخطّى، و2,278 assertion. الاختبار المتخطّى يحتاج تكامل Stripe/DB؛ لم يُنفذ اتصال Stripe حقيقي.
 
-هذه نتائج البيئة المحلية وليست تحققًا على Ubuntu. لم يُختبر Nginx أو PHP-FPM أو Supervisor أو Redis أو MySQL أو بناء الأصول على Linux/WSL، ولم يتم نشر التطبيق. أعد فحوص Composer والاختبارات على نسخة Linux معزولة قبل Staging. ملف `package-lock.json` ما زال غير موجود؛ تعذّر إنشاؤه هنا لأن npm registry غير متاح، ولم يُتحقق من `npm ci`.
+هذه نتائج البيئة المحلية وليست تحققًا على Ubuntu. لم يُختبر Nginx أو PHP-FPM أو Supervisor أو Redis أو MySQL أو بناء الأصول على Linux/WSL، ولم يتم نشر التطبيق. أعد فحوص Composer والاختبارات على نسخة Linux معزولة قبل Staging. ملف `package-lock.json` موجود بإصدار lockfile 3، ومتطلبات الحزم في قسم الجذر تطابق `package.json`؛ لكن `npm ci` و`npm run build` لم يُختبرا بعد.
 
 ## متطلبات الخادم
 
 1. Linux مدعوم من مزودك، Nginx، PHP-FPM، Composer، MySQL، Redis، Supervisor، وNode.js/npm لبناء أصول Vite. لم أفترض توزيعة أو أسماء خدمات أو مسارات Socket.
-2. استخدم PHP متوافقًا مع `composer.lock`. سجل الاعتماديات الحالي يتضمن مكونات Symfony 8.1 التي تتطلب PHP 8.4 أو أحدث؛ لذلك اعتمد PHP 8.4+ بعد التحقق على صورة الخادم باستخدام `composer check-platform-reqs`، حتى لو كانت قيمة `php` العامة في `composer.json` أوسع.
+2. استخدم PHP 8.4.1 أو أحدث ليتوافق مع متطلبات بعض الاعتماديات المقفلة في `composer.lock`. قيمة PHP العامة في `composer.json` أوسع من الحد الأدنى الفعلي؛ تحقق من PHP CLI وPHP-FPM باستخدام `composer check-platform-reqs` على نسخة Staging.
 3. ثبّت امتداد `redis` المتوافق مع إصدار PHP-FPM وCLI، وامتدادات PHP التي يطلبها Composer. تحقق على الخادم بالأوامر `php -v`, `php -m`, `php --ri redis`, و`composer check-platform-reqs`، ثم كرر الفحص لمفسر PHP-FPM نفسه.
 4. استخدم MySQL 8 متوافقًا مع مخطط التطبيق، ومستخدم قاعدة محدود الصلاحيات على قاعدة التطبيق. لا تستخدم حساب root من Laravel.
 5. خصص Redis موثوقًا مع مصادقة/TLS عند الحاجة، وشبكة غير عامة، وسعة ومراقبة. جميع عقد التطبيق في البيئة الواحدة يجب أن تستخدم مخزن Cache/Redis مشتركًا وبادئة مفاتيح واحدة خاصة بالتطبيق والبيئة كي تعمل الأقفال الموزعة. اضبط `REDIS_PREFIX` بقيمة فريدة لكل بيئة، مثل `room-booking-local:`, و`room-booking-staging:`, و`room-booking-production:`. تتشارك عقد البيئة الواحدة البادئة نفسها، ولا تستخدمها بيئة أخرى. يعزل `REDIS_PREFIX` مفاتيح Redis العامة، بما فيها Queue والجلسات والأقفال؛ أما `CACHE_PREFIX` فيعزل مفاتيح Laravel Cache أيضًا. أرقام قواعد Redis (`REDIS_DB` و`REDIS_CACHE_DB`) طبقة فصل إضافية وليست بديلًا عن بادئة فريدة.
@@ -77,7 +77,7 @@ sudo install -d -o room-booking -g room-booking -m 2770 /srv/room-booking-api/sh
 
 ## نشر إصدار وترحيلات قاعدة البيانات
 
-مدير الحزم المستخدم هو npm: المشروع يحتوي `package.json` وسكربتات Vite، ولا يحتوي حاليًا على lockfile. لذلك **بناء الأصول غير جاهز للنشر القابل للتكرار**. أنشئ `package-lock.json` بمصدر npm موثوق، وراجع الإصدارات المحلولة مقارنةً بإصدارات المشروع المقصودة، ثم تحقق في نسخة معزولة باستخدام `npm ci` قبل تنفيذ الخطوات التالية. نفّذ في Staging أولًا وبنفس PHP والامتدادات وإعدادات Redis/Queue المقصودة:
+مدير الحزم المستخدم هو npm: المشروع يحتوي `package.json` وسكربتات Vite و`package-lock.json` بإصدار lockfile 3 ومتطلبات جذرية متطابقة مع manifest. لم يُثبت ذلك أن التثبيت قابل لإعادة الإنتاج عمليًا؛ تحقق في نسخة Linux معزولة باستخدام `npm ci` ثم `npm run build` قبل Staging. يستخدم `RoomBookingDemoSeeder` كلمات مرور من متغيرات بيئة خاصة بحسابات العرض؛ ينشئ Admin اختياريًا فقط عند توفير `ROOM_BOOKING_DEMO_ADMIN_EMAIL` و`ROOM_BOOKING_DEMO_ADMIN_PASSWORD`. لا تشغّل Seeder على استضافة عامة قبل ضبط بيانات الدخول وحصر حسابات Staff/Admin لبيئة العرض. نفّذ في Staging أولًا وبنفس PHP والامتدادات وإعدادات Redis/Queue المقصودة:
 
 ```sh
 composer install --no-dev --prefer-dist --optimize-autoloader

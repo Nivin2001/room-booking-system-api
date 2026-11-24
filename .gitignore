@@ -1,6 +1,10 @@
 *.log
 .DS_Store
 .env
+.env.testing
+.env.local
+.env.staging
+.env.production.local
 .env.backup
 .env.production
 .phpactor.json
@@ -18,6 +22,19 @@
 /public/storage
 /storage/*.key
 /storage/pail
+# Local database exports and backup artifacts
+*.sql
+*.sql.gz
+*.dump
+*.bak
+*.backup
+# Local public-folder archives; preserve locally, but do not publish them
+/public/storage.zip
+/public/vendor/scribe.zip
+# Local test helpers and their SQLite database; not part of a release.
+/testing.sqlite
+/debug_phpunit_replica.php
+/debug_test_env.php
 /vendor
 Homestead.json
 Homestead.yaml
