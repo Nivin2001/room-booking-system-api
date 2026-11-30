@@ -1,0 +1,43 @@
+map $http_x_forwarded_proto $fastcgi_https {
+    default "";
+    https on;
+}
+
+server {
+    listen 0.0.0.0:${PORT} default_server;
+    server_name _;
+    root /var/www/html/public;
+    index index.php;
+
+    server_tokens off;
+    client_max_body_size 10m;
+    access_log /dev/stdout;
+    error_log /dev/stderr warn;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location = /index.php {
+        include fastcgi_params;
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_param SCRIPT_FILENAME $realpath_root/index.php;
+        fastcgi_param DOCUMENT_ROOT $realpath_root;
+        fastcgi_param HTTPS $fastcgi_https if_not_empty;
+        fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_read_timeout 90s;
+    }
+
+    location ~ \.php$ {
+        return 404;
+    }
+
+    location ~ /\. {
+        deny all;
+    }
+
+    location ~* \.(?:env|log|sql|sqlite|sqlite3|bak|backup)$ {
+        deny all;
+    }
+}

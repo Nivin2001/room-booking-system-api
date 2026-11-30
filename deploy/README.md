@@ -133,6 +133,37 @@ lsb_release -ds
 - Webhook Stripe يجب أن يصل إلى HTTPS endpoint `/api/v1/stripe/webhook`، مع signing secret من البيئة المقصودة. راقب التوقيع ونتائج المعالجة دون تسجيل محتوى العميل أو الأسرار.
 - اختبر في Staging تسجيل الدخول والصلاحيات والحجز والتوفر والتنبيهات ومسارات Checkout/Webhook/Refund بأدوات Stripe Test Mode فقط بعد موافقات المراحل المخصصة. لا تستخدم صفحة نجاح Checkout كدليل دفع.
 
+## Docker على Render Free
+
+يستخدم `Dockerfile` متعدد المراحل: Node 22 مع `npm ci` و`npm run build`، ثم PHP 8.4-FPM مع Composer production dependencies، وينتهي بصورة PHP-FPM وNginx وSupervisor. PHP extensions المطلوبة في صورة التشغيل تشمل `curl`, `exif`, `mbstring`, `pdo_mysql`, `pcntl`, `redis`, و`zip`؛ امتدادات PHP الأساسية المطلوبة بالقفل يجب أن تنجح أيضًا في `composer check-platform-reqs`. اربط Render Health Check بالمسار `/up`.
+
+لا تُنسخ ملفات البيئة أو `vendor` أو `node_modules` أو الاختبارات أو قواعد SQLite أو سجلات/صور التخزين المحلية إلى Docker build context. لا يشغّل Entrypoint migrations أو seeders أو Scheduler أو Refund Reconciliation. طبّق migrations يدويًا على قاعدة Staging الجديدة من بيئة آمنة بعد مراجعتها، قبل توجيه حركة المستخدمين إليها.
+
+### متغيرات Render المطلوبة
+
+- Laravel: `APP_ENV=production`, `APP_DEBUG=false`, `APP_KEY`, و`APP_URL` بعنوان HTTPS الذي يعرضه Render.
+- MySQL: `DB_CONNECTION=mysql`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, و`DB_PASSWORD`. يدعم `config/database.php` TLS عبر `MYSQL_ATTR_SSL_CA` الذي يشير إلى ملف CA موثوق داخل الصورة. لا تتجاوز التحقق من الشهادة.
+- Redis: `REDIS_CLIENT=phpredis`, `REDIS_PREFIX` فريد للتطبيق والبيئة، و`REDIS_URL` بصيغة TLS `rediss://...` أو إعدادات المضيف المنفصلة. استخدم `CACHE_STORE=redis` و`QUEUE_CONNECTION=redis` عندما تكون الخدمات الخارجية جاهزة.
+- الجلسات: `SESSION_DRIVER=database`, `SESSION_SECURE_COOKIE=true`, و`SESSION_HTTP_ONLY=true`. يتطلب ذلك تشغيل migration `sessions` على قاعدة Staging قبل استقبال المستخدمين.
+- Stripe Test Mode فقط للاختبار: `STRIPE_SECRET` و`STRIPE_WEBHOOK_SECRET` عبر Secrets في Render. لا تضع القيم في ملفات المشروع أو Docker build args.
+- البريد: استخدم مزودًا يمكن الوصول إليه من Render Free. منافذ SMTP الشائعة 25 و465 و587 محجوبة على Free؛ اختر HTTPS API أو منفذًا يسمح به المزود، وإلا لن تصل رسائل التحقق.
+- لا تفعّل Queue Worker إلا إذا كان Redis والـQueue مجهزين. إذا فُعّل `QUEUE_WORKER_ENABLED=true` يجب أن تكون `QUEUE_CONNECTION=redis` وأن يكون `REDIS_QUEUE_RETRY_AFTER` أكبر من 120 ثانية. القيمة الافتراضية للعامل متوقفة.
+
+### حدود الخطة المجانية
+
+لا تُشغّل عملية Scheduler أو Reconciliation في هذه الحاوية. Render Free يوقف Web Service بعد 15 دقيقة من الخمول، وقد يستغرق بدءه التالي نحو دقيقة. لا يوجد Background Worker مجاني منفصل؛ العامل الاختياري داخل حاوية الويب لن يعمل أثناء السكون، لذلك لا تعتمد عليه للمهام التي تتطلب تنفيذًا مستمرًا. احتفظ بالـScheduler وRefund Reconciliation معطلين.
+
+نظام الملفات مؤقت: ملفات `storage/app/public` ورابط `public/storage` يُنشآن عند بدء الحاوية، لكن الملفات المرفوعة تضيع عند إعادة التشغيل أو السكون أو إعادة النشر. لا تعتمد عليه لحفظ وسائط دائمة؛ استخدم تخزينًا خارجيًا دائمًا قبل اعتبار رفع الصور ميزة متاحة في Live Demo. لا يُنشئ البناء أي بيانات Demo.
+
+### اختبار محلي عند توفر Docker Engine
+
+```sh
+docker build -t room-booking-render .
+docker run --rm -p 10000:10000 -e PORT=10000 --env-file .env.local room-booking-render
+```
+
+استخدم ملف بيئة محليًا مستثنى من Git يحتوي إعدادات قاعدة اختبار منفصلة وخدمات خارجية اختبارية. لا تشغّل migrations تلقائيًا عند بدء الحاوية. افحص `/up`، وراجع سجلات Nginx وPHP-FPM، ثم اختبر اتصال MySQL/Redis وStripe Test Mode يدويًا بعد إعداد Staging. لم يُنفذ بناء أو تشغيل Docker في بيئة Windows الحالية إذا كان Docker Engine غير متاح.
+
 ## حدود هذه المرحلة
 
 لم يُختبر Nginx أو PHP-FPM على Linux، ولم تُشغّل خدمة أو Queue أو Scheduler، ولم يُنفذ اتصال Stripe أو Migration أو Backup حي. أسماء sockets والخدمات ومسارات الشهادات وحسابات النظام أمثلة غير مؤكدة حتى تُراجع على الخادم المستهدف.
