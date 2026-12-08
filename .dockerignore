@@ -10,6 +10,7 @@ auth.json
 *.key
 *.p12
 *.pfx
+isrgrootx1.pem.txt
 **/*.pem
 **/*.key
 **/*.p12

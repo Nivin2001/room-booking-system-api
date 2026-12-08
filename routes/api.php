@@ -18,13 +18,13 @@ use Illuminate\Support\Facades\Route;
 // public route
 Route::prefix('v1')->group(function () {
     // 🔓 Public
-    Route::post('login', [AuthController::class, 'login'])->middleware('throttle:api-login');
-    Route::post('register', [AuthController::class, 'register'])->middleware('throttle:api-register');
+    Route::post('login', [AuthController::class, 'login'])->middleware(['throttle:api-login', 'demo:api-auth']);
+    Route::post('register', [AuthController::class, 'register'])->middleware(['throttle:api-register', 'demo:registration']);
     Route::post('logout', [AuthController::class, 'logout'])->middleware('auth:sanctum');
     Route::get('email/verification-status', [EmailVerificationController::class, 'status'])
-        ->middleware(['auth:sanctum', 'role:customer']);
+        ->middleware(['auth:sanctum', 'demo:identity', 'role:customer']);
     Route::post('email/verification-notification', [EmailVerificationController::class, 'resend'])
-        ->middleware(['auth:sanctum', 'role:customer', 'throttle:verification-resend']);
+        ->middleware(['auth:sanctum', 'demo:identity', 'role:customer', 'throttle:verification-resend', 'demo:verification-resend']);
     Route::post('/stripe/webhook', [StripeWebhookController::class, 'handle']);
     Route::get('/payment/success', function (Request $request) {
         return response()->json([
@@ -40,7 +40,7 @@ Route::prefix('v1')->group(function () {
 
     // 🔐 Protected route // Customer
 
-    Route::middleware(['auth:sanctum', 'role:customer'])
+    Route::middleware(['auth:sanctum', 'demo:identity', 'role:customer'])
         ->prefix('customer')
         ->group(function () {
 
@@ -80,7 +80,7 @@ Route::prefix('v1')->group(function () {
         });
 
     // staff route protected by auth and staff middleware
-    Route::middleware(['auth:sanctum', 'role:staff'])->prefix('staff')->group(function () {
+    Route::middleware(['auth:sanctum', 'demo:identity', 'role:staff'])->prefix('staff')->group(function () {
 
         // 📋 Bookings
         Route::get('/bookings', [StaffBookingController::class, 'index']);
@@ -106,7 +106,7 @@ Route::prefix('v1')->group(function () {
 
     // 👑 Admin
     // admin route protected by auth and admin middleware
-    Route::middleware(['auth:sanctum', 'role:admin'])->prefix('admin')->group(function () {
+    Route::middleware(['auth:sanctum', 'demo:identity', 'role:admin'])->prefix('admin')->group(function () {
 
         // 👤 Manage Users
         Route::get('users', [UserController::class, 'index']);

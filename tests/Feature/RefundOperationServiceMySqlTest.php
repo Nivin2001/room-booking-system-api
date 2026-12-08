@@ -65,6 +65,7 @@ class RefundOperationServiceMySqlTest extends LaravelTestCase
             'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
+            'database.connections.mysql.unix_socket' => '',
         ]);
         DB::purge('mysql');
 
@@ -1276,6 +1277,44 @@ PHP;
         $this->assertSame(PaymentStatus::Pending, $payment->fresh()->status);
         $this->assertSame(0, RefundOperation::query()->where('payment_id', $payment->id)->count());
         $this->assertSame(0, PaymentTransaction::query()->where('payment_id', $payment->id)->where('type', 'refund')->count());
+    }
+
+    public function test_staff_approval_uses_overlap_current_read_before_locking_payment(): void
+    {
+        [$payment] = $this->makePaidPayment();
+        Booking::query()->whereKey($payment->booking_id)->update(['status' => BookingStatus::PendingStaffApproval->value]);
+        Auth::login($this->makeStaffForBooking($payment->booking_id));
+        Event::fake();
+        $this->mockBookingStateLock((int) $payment->booking_id);
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $queries[] = strtolower($query->sql);
+        });
+
+        $booking = app(BookingApprovalService::class)->approve($payment->booking_id);
+
+        $overlapReadIndex = null;
+        $paymentLockIndex = null;
+        foreach ($queries as $index => $sql) {
+            if ($overlapReadIndex === null
+                && str_contains($sql, 'from `bookings`')
+                && str_contains($sql, '`space_id`')
+                && str_contains($sql, '`start_time`')
+                && str_contains($sql, 'for update')) {
+                $overlapReadIndex = $index;
+            }
+            if ($paymentLockIndex === null
+                && str_contains($sql, 'from `payments`')
+                && str_contains($sql, 'for update')) {
+                $paymentLockIndex = $index;
+            }
+        }
+
+        $this->assertNotNull($overlapReadIndex, 'Expected approval conflict validation to use a locked current read.');
+        $this->assertNotNull($paymentLockIndex, 'Expected approval to lock its Payment row.');
+        $this->assertLessThan($paymentLockIndex, $overlapReadIndex, 'Overlap Booking rows must be read/locked before Payment.');
+        $this->assertSame(BookingStatus::Confirmed, $booking->status);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
     }
 
     public function test_staff_rejection_uses_refund_operation_and_replays_success_without_duplicate_transaction(): void

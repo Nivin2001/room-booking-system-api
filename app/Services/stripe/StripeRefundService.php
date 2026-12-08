@@ -77,6 +77,7 @@ class StripeRefundService
 
     private function configureStripe(): void
     {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
         Stripe::setApiKey(config('services.stripe.secret'));
     }
 }

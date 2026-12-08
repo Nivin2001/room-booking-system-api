@@ -29,7 +29,9 @@
                     @elseif (auth('web')->user()->role === 'admin')
                     <a class="btn btn-outline-secondary btn-sm px-3" href="{{ route('admin.dashboard') }}">لوحة الإدارة</a>
                     @endif
-                    <a class="btn btn-outline-secondary btn-sm px-3 d-none d-lg-inline-flex" href="{{ route('password.change') }}">كلمة المرور</a>
+                    @unless (config('demo.enabled') && auth('web')->user()->isDemoAccount())
+                        <a class="btn btn-outline-secondary btn-sm px-3 d-none d-lg-inline-flex" href="{{ route('password.change') }}">كلمة المرور</a>
+                    @endunless
                     <span class="small text-secondary d-none d-md-inline">مرحبًا، {{ auth('web')->user()->name }}</span>
                     <form method="POST" action="{{ route('logout') }}" class="m-0">
                         @csrf
@@ -37,7 +39,9 @@
                     </form>
                 @else
                     <a class="btn btn-outline-secondary btn-sm px-3" href="{{ route('login') }}">دخول</a>
-                    <a class="btn btn-brand btn-sm px-3" href="{{ route('register') }}">إنشاء حساب</a>
+                    @unless (config('demo.enabled'))
+                        <a class="btn btn-brand btn-sm px-3" href="{{ route('register') }}">إنشاء حساب</a>
+                    @endunless
                 @endauth
             </div>
             <details class="mobile-menu">
@@ -54,7 +58,9 @@
                         @elseif (auth('web')->user()->role === 'admin')
                             <a class="btn btn-outline-secondary" href="{{ route('admin.dashboard') }}">لوحة الإدارة</a>
                         @endif
-                        <a class="btn btn-outline-secondary" href="{{ route('password.change') }}">تغيير كلمة المرور</a>
+                        @unless (config('demo.enabled') && auth('web')->user()->isDemoAccount())
+                            <a class="btn btn-outline-secondary" href="{{ route('password.change') }}">تغيير كلمة المرور</a>
+                        @endunless
                         <div class="small text-secondary px-2 py-1">مرحبًا، {{ auth('web')->user()->name }}</div>
                         <form method="POST" action="{{ route('logout') }}" class="m-0">
                             @csrf
@@ -62,7 +68,9 @@
                         </form>
                     @else
                         <a class="btn btn-outline-secondary" href="{{ route('login') }}">تسجيل الدخول</a>
-                        <a class="btn btn-brand" href="{{ route('register') }}">إنشاء حساب</a>
+                        @unless (config('demo.enabled'))
+                            <a class="btn btn-brand" href="{{ route('register') }}">إنشاء حساب</a>
+                        @endunless
                     @endauth
                 </div>
             </details>
@@ -70,6 +78,11 @@
     </nav>
 
     <main class="container py-4 py-lg-5">
+        @if (config('demo.enabled'))
+            <div class="alert alert-info" role="note">
+                نسخة تجريبية: لا تدخل بيانات شخصية حقيقية. المبالغ وحالات الدفع هنا تجريبية؛ وأي Checkout يستخدم Stripe Test Mode ولا يمثل تحصيلًا حقيقيًا.
+            </div>
+        @endif
         @if (session('auth_notice'))
             <div class="alert alert-success" role="status">{{ session('auth_notice') }}</div>
         @endif

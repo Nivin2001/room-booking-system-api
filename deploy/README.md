@@ -7,15 +7,15 @@
 - Laravel 12 يعرّف فحص الصحة `/up` في `bootstrap/app.php`. الفحص لا يثبت وحده اتصال قاعدة البيانات أو Redis أو Queue.
 - المهام المجدولة حاليًا: `bookings:reminders` و`bookings:expire` كل دقيقة مع `onOneServer()` و`withoutOverlapping(5)`؛ و`refunds:reconcile --limit=100` كل دقيقة مع `withoutOverlapping(2)`. المصالحة تتطلب Redis lock مشتركًا، وقفل العملية الواحدة مدته 900 ثانية.
 - `webhooks:prune` موجود بوضع Dry Run افتراضي، لكنه غير مجدول. خيار `--execute` يحذف فقط سجلات Webhook المعالجة الأقدم من فترة الاحتفاظ (الافتراضي 90 يومًا). أبقه يدويًا بعد مراجعة العدد والنسخة الاحتياطية؛ لا تضفه إلى cron بصيغة الحذف التلقائي.
-- `SendBookingReminderJob` فريد لكل حجز لمدة ساعتين، ويعيد المحاولة خمس مرات بفواصل `[30, 60, 120, 300]` ثانية. حفظ الإشعار وعلامة الإرسال يجريان في معاملة قاعدة البيانات. كما أن مستمعي أحداث أخرى في التطبيق تستخدم Queue؛ لذلك لا تعتمد على `QUEUE_CONNECTION=sync` في النشر.
-- إعدادات Laravel الحالية تجعل Cache الافتراضي `database` وQueue الافتراضي `database`. التطبيق يستخدم أقفال Redis صراحةً للمصالحة، و`onOneServer()` يحتاج مخزن Cache موزعًا مشتركًا. قالب الإنتاج يختار Redis للـCache والـQueue والجلسات، مع ضرورة التأكد من تشغيل امتداد `phpredis` على PHP-FPM والـCLI معًا.
+- `SendBookingReminderJob` فريد لكل حجز لمدة ساعتين، ويعيد المحاولة خمس مرات بفواصل `[30, 60, 120, 300]` ثانية عند استخدام Queue فعلية. قالب العرض يضبط `QUEUE_CONNECTION=sync`: عندها تنفذ المهام التي تطلب Queue فورًا ضمن الطلب ولا تتوفر لها متانة Queue أو retries. لا تعتمد على هذا الإعداد للتذكيرات أو التعافي المالي.
+- إعدادات Laravel الافتراضية تجعل Cache وQueue على قاعدة البيانات، بينما قالب العرض يختار Redis للـCache والجلسات و`sync` للـQueue. التطبيق يستخدم أقفال Redis صراحةً للمصالحة، و`onOneServer()` يحتاج مخزن Cache موزعًا مشتركًا؛ تأكد من تشغيل امتداد `phpredis` على PHP-FPM والـCLI معًا.
 - إعداد Stripe في `config/services.php` يقرأ `STRIPE_SECRET` و`STRIPE_WEBHOOK_SECRET`. لا يقرأ مسار Checkout الحالي `STRIPE_KEY`؛ Checkout مستضاف من الخادم. استخدم Test Mode فقط في Staging، واضبط endpoint HTTPS الفعلي في Stripe Dashboard في مرحلة الإطلاق. لا تضع أسرارًا داخل ملفات إعدادات أو سجلات.
 - التطبيق يخزن صور المساحات على قرص `public` (`storage/app/public`) ويحتاج رابط `public/storage` أو تخزينًا مشتركًا مناسبًا. لا تجعل ملفات المشروع أو `.env` متاحة من Document Root.
 - المنطقة الزمنية في `config/app.php` مضبوطة حاليًا مباشرةً على `Asia/Gaza`، و`APP_TIMEZONE` غير مستخدم في هذا الملف. لذلك لا تضبط متغيرًا بهذا الاسم وتتوقع أن يغيّر الوقت؛ راجع اعتماد المشروع على هذا التوقيت قبل أي تعديل برمجي منفصل.
 
 ## حالة التحقق المعروفة
 
-بحسب آخر تحقق محلي بتاريخ 2026-11-24: Laravel 12، PHP 8.4، و`composer audit` أظهر صفر advisories. الإصدارات المقفلة ذات الصلة هي `symfony/http-foundation`, `symfony/http-kernel`, و`symfony/routing` عند `7.4.23`، و`symfony/yaml` عند `8.1.11`. نجحت المجموعة الكاملة بـ282 اختبارًا، دون فشل، واختبار واحد متخطّى، و2,278 assertion. الاختبار المتخطّى يحتاج تكامل Stripe/DB؛ لم يُنفذ اتصال Stripe حقيقي.
+بحسب آخر تحقق محلي بتاريخ 2026-11-24: Laravel 12، PHP 8.4، و`composer audit` أظهر صفر advisories. الإصدارات المقفلة ذات الصلة هي `symfony/http-foundation`, `symfony/http-kernel`, و`symfony/routing` عند `7.4.23`، و`symfony/yaml` عند `8.1.11`. نتائج مجموعات التحقق المنفصلة: Full local regression suite: 303 passed, 1 skipped, 2,423 assertions؛ Demo account concurrency tests: 12 passed, 170 assertions؛ TiDB compatibility tests: 12 passed, 351 assertions. هذه نتائج تشغيلات منفصلة وليست نتيجة تشغيل واحد. الاختبار المتخطّى يحتاج تكامل Stripe/DB؛ لم يُنفذ اتصال Stripe حقيقي.
 
 هذه نتائج البيئة المحلية وليست تحققًا على Ubuntu. لم يُختبر Nginx أو PHP-FPM أو Supervisor أو Redis أو MySQL أو بناء الأصول على Linux/WSL، ولم يتم نشر التطبيق. أعد فحوص Composer والاختبارات على نسخة Linux معزولة قبل Staging. ملف `package-lock.json` موجود بإصدار lockfile 3، ومتطلبات الحزم في قسم الجذر تطابق `package.json`؛ لكن `npm ci` و`npm run build` لم يُختبرا بعد.
 
@@ -29,11 +29,15 @@
 
 ## Environment والأسرار
 
-`deploy/.env.production.example` نموذج آمن بلا مفاتيح أو كلمات مرور. يستخدم `LOG_CHANNEL=daily` و`LOG_DAILY_DAYS=14` لتحديد مدة الاحتفاظ بسجلات Laravel؛ أضف حدًا للسعة أو إرسالًا إلى خدمة سجلات مركزية لأن عدد الأيام وحده لا يضع حدًا لحجم الملفات عند ارتفاع معدل التسجيل. أنشئ ملف البيئة الحقيقي خارج Document Root ومن Secret Manager، واضبط الملكية والصلاحيات كي يقرأه PHP-FPM وعامل Queue فقط. أنشئ `APP_KEY` على الخادم المقصود عبر الإجراء المعتمد؛ لا تعِد توليده بعد بدء استخدام الجلسات أو البيانات المشفرة. إعداد البريد يستخدم `MAIL_SCHEME` الذي يقرأه `config/mail.php`؛ تحقق من أن مزود SMTP يفرض TLS وفق المنفذ والسياسة المختارين.
+`deploy/.env.production.example` قالب Demo بلا مفاتيح أو كلمات مرور فعلية. يضبط `LOG_CHANNEL=stderr` كي تظهر سجلات Laravel ضمن سجلات الحاوية، و`LOG_LEVEL=info`. أنشئ ملف البيئة الحقيقي خارج Document Root ومن Secret Manager، واضبط الملكية والصلاحيات كي يقرأه PHP-FPM فقط. أنشئ `APP_KEY` على الخادم المقصود عبر الإجراء المعتمد؛ لا تعِد توليده بعد بدء استخدام الجلسات أو البيانات المشفرة.
+
+يستخدم قالب العرض `DEMO_MODE=true` و`MAIL_MAILER=array`. وضع Demo ينشئ هوية Customer اصطناعية مستقلة لكل جلسة، ولا يرسل أو يسجل بريدًا؛ كما يعطّل التسجيل واستعادة كلمة المرور وإعادة التحقق وتغيير كلمة مرور حساب Demo وتسجيل API. لا تنشر حساب Customer أو Staff مشتركًا. يسمح دخول مالك المشروع عبر الويب فقط عندما تطابق قيمة `DEMO_OWNER_EMAIL` حساب Admin خاصًا. عند إنشاء Admin اختياريًا عبر `RoomBookingDemoSeeder`، مرّر بريده وكلمة مروره عبر أسرار التشغيل `ROOM_BOOKING_DEMO_ADMIN_EMAIL` و`ROOM_BOOKING_DEMO_ADMIN_PASSWORD`، واجعل `DEMO_OWNER_EMAIL` مطابقًا للبريد؛ يرفض Seeder أي عدم تطابق ولا يغيّر كلمة مرور حساب قائم. لا تضع القيم في Git ولا تشارك بيانات الدخول. ينشئ Seeder أربع مساحات وفئات فقط، مع حساب فهرس داخلي غير قابل للدخول عند غياب Admin؛ ولا ينشئ حسابات Staff/Customer مشتركة أو حجوزات/مدفوعات تجريبية قديمة.
+
+`MAIL_MAILER=array` يتخلص من الرسائل بدل إرسالها أو تدوينها. لذلك لا تستخدمه خارج Demo إذا كان المستخدمون يحتاجون التحقق أو استعادة الحساب؛ في `DEMO_MODE=false` اضبط Mailer خاصًا فعليًا قبل فتح التسجيل العام. لا تستخدم `MAIL_MAILER=log` مع روابط تحقق أو استعادة صالحة.
 
 ابدأ بـStaging منفصل: قاعدة بيانات، Redis prefix، نطاق، بريد، ومفاتيح Stripe Test Mode. إعدادات Stripe الفعلية هي `STRIPE_SECRET` و`STRIPE_WEBHOOK_SECRET`. مفتاح النشر من نوع Test يكون في Staging فقط، ولا تستخدم Live credentials حتى اعتماد إطلاق منفصل. لا تنشئ Endpoint عامًا محليًا أو تستخدم Stripe CLI كبديل لإعداد Webhook إنتاجي.
 
-القالب يوصي بـ`SESSION_DRIVER=redis` لتعدد عقد الويب. يمكن الإبقاء على `database` إذا كان هذا قرار التشغيل، مع التأكد من Migration جدول sessions. اضبط `SESSION_SECURE_COOKIE=true` خلف HTTPS، وراجع `APP_URL` والمنطقة الزمنية وفق موقع التشغيل. لا تخزن `.env` في Git أو ضمن Document Root.
+القالب يضبط `SESSION_DRIVER=redis` و`SESSION_STORE=redis` مع `SESSION_ENCRYPT=true` و`SESSION_SECURE_COOKIE=true`، لذلك يلزم Redis متاح عبر TLS قبل تشغيل الموقع. اضبط `APP_URL` على عنوان HTTPS الفعلي. لا تخزن `.env` في Git أو ضمن Document Root.
 
 ## Nginx وPHP-FPM وHTTPS
 
@@ -77,7 +81,7 @@ sudo install -d -o room-booking -g room-booking -m 2770 /srv/room-booking-api/sh
 
 ## نشر إصدار وترحيلات قاعدة البيانات
 
-مدير الحزم المستخدم هو npm: المشروع يحتوي `package.json` وسكربتات Vite و`package-lock.json` بإصدار lockfile 3 ومتطلبات جذرية متطابقة مع manifest. لم يُثبت ذلك أن التثبيت قابل لإعادة الإنتاج عمليًا؛ تحقق في نسخة Linux معزولة باستخدام `npm ci` ثم `npm run build` قبل Staging. يستخدم `RoomBookingDemoSeeder` كلمات مرور من متغيرات بيئة خاصة بحسابات العرض؛ ينشئ Admin اختياريًا فقط عند توفير `ROOM_BOOKING_DEMO_ADMIN_EMAIL` و`ROOM_BOOKING_DEMO_ADMIN_PASSWORD`. لا تشغّل Seeder على استضافة عامة قبل ضبط بيانات الدخول وحصر حسابات Staff/Admin لبيئة العرض. نفّذ في Staging أولًا وبنفس PHP والامتدادات وإعدادات Redis/Queue المقصودة:
+مدير الحزم المستخدم هو npm: المشروع يحتوي `package.json` وسكربتات Vite و`package-lock.json` بإصدار lockfile 3 ومتطلبات جذرية متطابقة مع manifest. لم يُثبت ذلك أن التثبيت قابل لإعادة الإنتاج عمليًا؛ تحقق في نسخة Linux معزولة باستخدام `npm ci` ثم `npm run build` قبل Staging. يجهز `RoomBookingDemoSeeder` أربع مساحات وفئات، ولا ينشئ حجوزات أو Payments تجريبية أو حسابات Staff/Customer مشتركة. ينشئ حساب فهرس داخليًا عشوائي كلمة المرور عند غياب Admin، أو يستخدم Admin موجودًا/اختياريًا عند توفير `ROOM_BOOKING_DEMO_ADMIN_EMAIL` و`ROOM_BOOKING_DEMO_ADMIN_PASSWORD` المطابقين لـ`DEMO_OWNER_EMAIL`. لا تُعرض أسرار الحساب في مخرجات Seeder ولا يُستبدل سر حساب موجود عند إعادة التشغيل. على قاعدة جديدة شغّل هذا الـSeeder باسمه الصريح فقط؛ لا تشغّل `DatabaseSeeder` الافتراضي لأنه ينشئ `Test User`. لا تشغّل Seeder على استضافة عامة قبل مراجعة البيانات وضبط أسرار حساب المالك وعدم مشاركة حسابات Staff. نفّذ في Staging أولًا وبنفس PHP والامتدادات وإعدادات Redis/Queue المقصودة:
 
 ```sh
 composer install --no-dev --prefer-dist --optimize-autoloader
@@ -137,21 +141,25 @@ lsb_release -ds
 
 يستخدم `Dockerfile` متعدد المراحل: Node 22 مع `npm ci` و`npm run build`، ثم PHP 8.4-FPM مع Composer production dependencies، وينتهي بصورة PHP-FPM وNginx وSupervisor. PHP extensions المطلوبة في صورة التشغيل تشمل `curl`, `exif`, `mbstring`, `pdo_mysql`, `pcntl`, `redis`, و`zip`؛ امتدادات PHP الأساسية المطلوبة بالقفل يجب أن تنجح أيضًا في `composer check-platform-reqs`. اربط Render Health Check بالمسار `/up`.
 
-لا تُنسخ ملفات البيئة أو `vendor` أو `node_modules` أو الاختبارات أو قواعد SQLite أو سجلات/صور التخزين المحلية إلى Docker build context. لا يشغّل Entrypoint migrations أو seeders أو Scheduler أو Refund Reconciliation. طبّق migrations يدويًا على قاعدة Staging الجديدة من بيئة آمنة بعد مراجعتها، قبل توجيه حركة المستخدمين إليها.
+أنشئ Render Web Service بنوع Runtime = Docker وخطة Free، واربطه بالفرع والإصدار المعتمدين. أدخل متغيرات القالب كـEnvironment Variables في لوحة Render، واجعل القيم الحساسة من نوع Secret. تستخدم الصورة المنفذ `PORT` الذي توفره Render وتربط Nginx على `0.0.0.0`؛ لا تثبّت منفذًا داخليًا بديلًا. لا تشغّل خدمة Background Worker أو Scheduler ضمن هذا الإعداد المجاني.
+
+لا تُنسخ ملفات البيئة أو `vendor` أو `node_modules` أو الاختبارات أو قواعد SQLite أو سجلات/صور التخزين المحلية إلى Docker build context. لا يشغّل Entrypoint migrations أو seeders أو Scheduler أو Refund Reconciliation. لا تُشغّل migrations أو seeders تلقائيًا عند Deployment أو إعادة تشغيل الحاوية؛ طبّق migrations المعتمدة يدويًا على قاعدة Staging الجديدة من بيئة آمنة بعد مراجعتها، قبل توجيه حركة المستخدمين إليها.
 
 ### متغيرات Render المطلوبة
 
-- Laravel: `APP_ENV=production`, `APP_DEBUG=false`, `APP_KEY`, و`APP_URL` بعنوان HTTPS الذي يعرضه Render.
-- MySQL: `DB_CONNECTION=mysql`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, و`DB_PASSWORD`. يدعم `config/database.php` TLS عبر `MYSQL_ATTR_SSL_CA` الذي يشير إلى ملف CA موثوق داخل الصورة. لا تتجاوز التحقق من الشهادة.
-- Redis: `REDIS_CLIENT=phpredis`, `REDIS_PREFIX` فريد للتطبيق والبيئة، و`REDIS_URL` بصيغة TLS `rediss://...` أو إعدادات المضيف المنفصلة. استخدم `CACHE_STORE=redis` و`QUEUE_CONNECTION=redis` عندما تكون الخدمات الخارجية جاهزة.
-- الجلسات: `SESSION_DRIVER=database`, `SESSION_SECURE_COOKIE=true`, و`SESSION_HTTP_ONLY=true`. يتطلب ذلك تشغيل migration `sessions` على قاعدة Staging قبل استقبال المستخدمين.
-- Stripe Test Mode فقط للاختبار: `STRIPE_SECRET` و`STRIPE_WEBHOOK_SECRET` عبر Secrets في Render. لا تضع القيم في ملفات المشروع أو Docker build args.
-- البريد: استخدم مزودًا يمكن الوصول إليه من Render Free. منافذ SMTP الشائعة 25 و465 و587 محجوبة على Free؛ اختر HTTPS API أو منفذًا يسمح به المزود، وإلا لن تصل رسائل التحقق.
-- لا تفعّل Queue Worker إلا إذا كان Redis والـQueue مجهزين. إذا فُعّل `QUEUE_WORKER_ENABLED=true` يجب أن تكون `QUEUE_CONNECTION=redis` وأن يكون `REDIS_QUEUE_RETRY_AFTER` أكبر من 120 ثانية. القيمة الافتراضية للعامل متوقفة.
+- Laravel: `APP_ENV=production`, `APP_DEBUG=false`, `APP_KEY`, و`APP_URL` بعنوان HTTPS الذي يعرضه Render. يضبط قالب Portfolio `DEMO_MODE=true` و`DEMO_MAX_ACCOUNTS=100`؛ يسمح فقط لحساب Admin المطابق لـ`DEMO_OWNER_EMAIL` بتسجيل دخول عادي.
+- MySQL/TiDB: `DB_CONNECTION=mysql`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME`, و`DB_PASSWORD`. اضبط `MYSQL_ATTR_SSL_CA=/etc/ssl/certs/ca-certificates.crt` في صورة Docker؛ يفعّل إعداد PDO التحقق من شهادة الخادم عند وجود CA، مع الحفاظ على اتصال MySQL المحلي بلا TLS عندما لا يُحدد CA. لا تتجاوز التحقق من الشهادة.
+- Upstash Redis: اضبط `REDIS_CLIENT=phpredis`, `REDIS_URL=rediss://default:<URL_ENCODED_PASSWORD>@<UPSTASH_HOST>:6379/0`, `REDIS_DB=0`, `REDIS_CACHE_DB=0`, و`CACHE_STORE=redis`. اجعل `REDIS_PREFIX` و`CACHE_PREFIX` ثابتين وفريدين لهذا التطبيق والبيئة، ولا تشاركهما مع بيئة أخرى.
+- الجلسات: `SESSION_DRIVER=redis`, `SESSION_STORE=redis`, `SESSION_ENCRYPT=true`, `SESSION_SECURE_COOKIE=true`, و`SESSION_HTTP_ONLY=true`. لا تحتاج هذه الإعدادات Migration لجدول sessions.
+- Queue والبريد للعرض: `QUEUE_CONNECTION=sync`, `QUEUE_WORKER_ENABLED=false`, و`MAIL_MAILER=array`. Queue sync ينفذ مستمعي `ShouldQueue` فورًا داخل الطلب، بلا تخزين دائم أو retries؛ Mailer array يتخلص من الرسائل دون إرسالها أو تسجيل روابطها.
+- السجلات والتطبيق: `APP_ENV=production`, `APP_DEBUG=false`, `LOG_CHANNEL=stderr`, و`LOG_LEVEL=info`، إضافة إلى `APP_KEY` و`APP_URL` والأسرار المطلوبة عبر Render Secret Environment Variables.
+- Stripe Test Mode فقط في Demo: اضبط `STRIPE_SECRET` بمفتاح `sk_test_` أو `rk_test_` و`STRIPE_WEBHOOK_SECRET` من Webhook endpoint الخاص بـTest Mode عبر Secrets في Render. يوقف التطبيق Checkout/استعلامات Stripe/Refund إذا كان Demo مفعّلًا والمفتاح ليس Test، ويرفض Webhooks الحية أو غير المعلّمة قبل تسجيلها. لا تضع القيم في ملفات المشروع أو Docker build args، ولا تستخدم حسابًا أو Endpoint حيًا.
+- البريد ووضع Demo: التسجيل العام وForgot/Reset Password وVerification Resend وتسجيل API معطل في Demo Mode. زر «جرّب النسخة التجريبية» ينشئ Customer منفصلًا ومؤكدًا لكل جلسة، بحد إجمالي افتراضي 100 حساب وحدود طلبات لكل IP. الحسابات التجريبية تبقى في قاعدة البيانات؛ عند بلوغ الحد يلزم تنظيف قاعدة Demo يدويًا بعد مراجعة البيانات، ولا يُحذف أي حساب تلقائيًا. لا توفّر بيانات Staff/Admin للزوار. في الوضع العادي `DEMO_MODE=false` تبقى قواعد المصادقة المعتادة، ويلزم Mailer فعلي للتحقق وإعادة التعيين.
+- لا تفعّل Queue Worker في إعداد العرض الحالي. إذا غُيّر الإعداد مستقبلًا إلى Queue دائمة، يلزم تشغيل عامل موثوق ومراقب خارج دورة حياة Web Service المجانية؛ لا تعتمد على عامل داخل خدمة Render التي قد تنام.
 
 ### حدود الخطة المجانية
 
-لا تُشغّل عملية Scheduler أو Reconciliation في هذه الحاوية. Render Free يوقف Web Service بعد 15 دقيقة من الخمول، وقد يستغرق بدءه التالي نحو دقيقة. لا يوجد Background Worker مجاني منفصل؛ العامل الاختياري داخل حاوية الويب لن يعمل أثناء السكون، لذلك لا تعتمد عليه للمهام التي تتطلب تنفيذًا مستمرًا. احتفظ بالـScheduler وRefund Reconciliation معطلين.
+اترك Scheduler وRefund Reconciliation معطلين في Render Free. الحجوزات الآمنة المنتهية تُنهى عند طلب إتاحة الفترة نفسها أو محاولة إنشاء حجز متداخل، بحد أقصى 100 مرشح لكل طلب؛ لذلك لا يعتمد تحرير المواعيد الآمنة على استيقاظ Scheduler. التذكيرات ومصالحة RefundOperations لا تعمل دوريًا؛ راجع `bookings:recovery-report` يدويًا، ولا تعتبر الدفع/الاسترداد المجهول محسومًا بمرور الوقت. الحجوزات ذات Payment/Checkout غير المحسوم تبقى حاجزة وتحتاج أدلة Recovery أو مراجعة بشرية. لا تفعّل الأمر المالي الدوري إلا بعد اعتماد بيئة Queue/Worker مستمرة ومراقبة ومراجعة العمليات القديمة. Render Free يوقف Web Service بعد 15 دقيقة من الخمول، وقد يستغرق بدءه التالي نحو دقيقة، ولا يوفر Background Worker مجانيًا منفصلًا.
 
 نظام الملفات مؤقت: ملفات `storage/app/public` ورابط `public/storage` يُنشآن عند بدء الحاوية، لكن الملفات المرفوعة تضيع عند إعادة التشغيل أو السكون أو إعادة النشر. لا تعتمد عليه لحفظ وسائط دائمة؛ استخدم تخزينًا خارجيًا دائمًا قبل اعتبار رفع الصور ميزة متاحة في Live Demo. لا يُنشئ البناء أي بيانات Demo.
 

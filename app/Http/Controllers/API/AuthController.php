@@ -81,6 +81,10 @@ class AuthController extends Controller
         ], 401);
     }
 
+    if (config('demo.enabled') && ! $user->isDemoOwner()) {
+        return response()->json(['message' => 'API authentication is unavailable in demo mode.'], 404);
+    }
+
     $token = $user->createToken('customer_token')->plainTextToken;
 
     return response()->json([

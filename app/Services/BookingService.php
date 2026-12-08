@@ -75,6 +75,21 @@ class BookingService
 // }
     public function createBooking($user, array $data): Booking
     {
+        // Run the bounded, same-slot expiry pass before the booking transaction
+        // begins. The final create path still locks Space and performs its
+        // current overlap read, so this pass never grants availability itself.
+        $preflightSpace = Space::query()->findOrFail($data['space_id']);
+        [$candidateStart, $candidateEnd] = $this->availabilityService->validateTimeRange(
+            $preflightSpace,
+            $data['start_time'],
+            $data['end_time'],
+        );
+        app(PendingBookingExpiryService::class)->expireDueForSpace(
+            (int) $preflightSpace->id,
+            $candidateStart,
+            $candidateEnd,
+        );
+
         $booking = DB::transaction(function () use ($user, $data) {
             // The space row exists even when it has no bookings, so it is the
             // stable serialization point for all booking attempts for a space.
@@ -88,8 +103,8 @@ class BookingService
                 $data['end_time'],
             );
 
-            $isAvailable = $this->availabilityService->isAvailable(
-                $data['space_id'],
+            $isAvailable = $this->availabilityService->isAvailableForBooking(
+                $space,
                 $start,
                 $end,
             );
@@ -201,6 +216,30 @@ class BookingService
                 throw (new \Illuminate\Database\Eloquent\ModelNotFoundException)->setModel(Booking::class, [$id]);
             }
 
+            // Prepare the candidate range and acquire any overlapping Booking
+            // rows before locking Payment, preserving Space -> Booking -> Payment.
+            // Defer validation errors until after the existing payment/status
+            // guards so externally visible rejection precedence remains stable.
+            $rangeValidationException = null;
+            $candidateRange = null;
+            try {
+                $candidateRange = $this->availabilityService->validateTimeRange(
+                    $space,
+                    $data['start_time'],
+                    $data['end_time'],
+                );
+            } catch (\DomainException|\InvalidArgumentException $exception) {
+                $rangeValidationException = $exception;
+            }
+
+            $hasOverlap = $candidateRange !== null
+                && $this->availabilityService->hasOverlappingBookingsCurrentRead(
+                    $space,
+                    $candidateRange[0],
+                    $candidateRange[1],
+                    (int) $booking->id,
+                );
+
             // Keep this guard in the service as well as the Policy: callers
             // outside the HTTP controller must not reschedule a charged booking.
             $payment = $booking->payment()
@@ -219,20 +258,13 @@ class BookingService
                 throw new \DomainException('Cannot update past or ongoing booking');
             }
 
-            [$start, $end] = $this->availabilityService->validateTimeRange(
-                $space,
-                $data['start_time'],
-                $data['end_time'],
-            );
+            if ($rangeValidationException !== null) {
+                throw $rangeValidationException;
+            }
 
-            $isAvailable = $this->availabilityService->isAvailable(
-                $booking->space_id,
-                $start,
-                $end,
-                $booking->id
-            );
+            [$start, $end] = $candidateRange;
 
-            if (! $isAvailable) {
+            if ($hasOverlap) {
                 throw new \DomainException('This time slot is already booked');
             }
 

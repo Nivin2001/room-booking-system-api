@@ -41,6 +41,10 @@ class StripeCheckoutService
             return 'booking_expired';
         }
 
+        if (! app(StripeModeGuard::class)->outboundAllowed()) {
+            return 'checkout_unavailable';
+        }
+
         // Do not render a payable action when this environment has not been migrated
         // for durable checkout attempts; createCheckoutSession requires that table.
         if (! Schema::hasTable('checkout_attempts')) {
@@ -98,6 +102,8 @@ class StripeCheckoutService
     /** Reconcile the active attempt only. This method never creates a Checkout Session. */
     public function reconcileCheckoutAttempt(Booking $booking): array
     {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
+
         $snapshot = DB::transaction(function () use ($booking) {
             [, $lockedBooking] = app(\App\Services\BookingLockService::class)->lockSpaceAndBooking($booking->id);
             $payment = Payment::query()->where('booking_id', $lockedBooking->id)->lockForUpdate()->first();
@@ -201,6 +207,8 @@ class StripeCheckoutService
         ?string $successUrl = null,
         ?string $cancelUrl = null,
     ): array {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
+
         $requestKey = trim($requestKey);
         if (strlen($requestKey) < 16 || strlen($requestKey) > 255) {
             throw new \InvalidArgumentException('A stable checkout request key is required.');
@@ -440,6 +448,7 @@ class StripeCheckoutService
         ?string $successUrl = null,
         ?string $cancelUrl = null,
     ): object {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
         Stripe::setApiKey(config('services.stripe.secret'));
 
         return Session::create([
@@ -466,6 +475,7 @@ class StripeCheckoutService
 
     protected function retrieveSession(string $sessionId): object
     {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
         Stripe::setApiKey(config('services.stripe.secret'));
 
         return Session::retrieve($sessionId);
@@ -473,6 +483,7 @@ class StripeCheckoutService
 
     public function expireCheckoutSession(string $sessionId): object
     {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
         Stripe::setApiKey(config('services.stripe.secret'));
         $session = Session::retrieve($sessionId);
 
@@ -483,6 +494,7 @@ class StripeCheckoutService
 
     protected function findSessionsByAttempt(CheckoutAttempt $attempt): array
     {
+        app(StripeModeGuard::class)->assertOutboundAllowed();
         Stripe::setApiKey(config('services.stripe.secret'));
         $matches = [];
         $startingAfter = null;

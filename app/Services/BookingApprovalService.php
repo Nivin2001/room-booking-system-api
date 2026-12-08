@@ -43,6 +43,12 @@ class BookingApprovalService
             $booking = DB::transaction(function () use ($bookingId) {
 
             [$space, $booking] = app(BookingLockService::class)->lockSpaceAndBooking($bookingId);
+            $overlap = app(AvailabilityService::class)->hasOverlappingBookingsCurrentRead(
+                $space,
+                $booking->start_time,
+                $booking->end_time,
+                (int) $booking->id,
+            );
             $payment = Payment::query()
                 ->where('booking_id', $booking->id)
                 ->lockForUpdate()
@@ -60,18 +66,6 @@ class BookingApprovalService
                     'Booking approval requires a related payment in paid status.'
                 );
             }
-
-            $overlap = Booking::query()
-                ->where('space_id', $space->id)
-                ->whereKeyNot($booking->id)
-                ->whereIn('status', [
-                    BookingStatus::PendingPayment->value,
-                    BookingStatus::PendingStaffApproval->value,
-                    BookingStatus::Confirmed->value,
-                ])
-                ->where('start_time', '<', $booking->end_time)
-                ->where('end_time', '>', $booking->start_time)
-                ->exists();
 
             if ($overlap) {
                 throw new \DomainException('Booking cannot be approved because its time slot is no longer available.');

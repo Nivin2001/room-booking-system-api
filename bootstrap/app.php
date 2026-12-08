@@ -15,6 +15,7 @@ return Application::configure(basePath: dirname(__DIR__))
         //
          $middleware->alias([
         'role' => \App\Http\Middleware\RoleMiddleware::class,
+        'demo' => \App\Http\Middleware\DemoModeMiddleware::class,
     ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {

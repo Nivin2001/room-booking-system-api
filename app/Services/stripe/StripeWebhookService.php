@@ -55,6 +55,15 @@ class StripeWebhookService
 
     public function processEvent(object $event, array $payload = [], ?CarbonInterface $webhookReceivedAt = null)
     {
+        if (! app(StripeModeGuard::class)->allowsWebhook($event)) {
+            Log::warning('Rejected a live or unmarked Stripe event while Demo Mode is enabled.', [
+                'event_id' => is_string($event->id ?? null) ? $event->id : null,
+                'event_type' => is_string($event->type ?? null) ? $event->type : null,
+            ]);
+
+            return response()->json(['error' => 'demo_mode_test_events_only'], 400);
+        }
+
         // Direct service callers (including tests) use invocation time. HTTP
         // requests pass the timestamp captured immediately after signature check.
         $webhookReceivedAt ??= CarbonImmutable::now('UTC');
@@ -283,6 +292,16 @@ class StripeWebhookService
             return response()->json(['error' => 'Checkout session does not match the local payment'], 422);
         }
         [$space, $booking] = $locked;
+        // Read conflicts after the Space lock and before the Payment lock. On
+        // TiDB this must be a current read because the transaction may have
+        // waited for the Space lock while another booking committed.
+        $hasBookingOverlap = app(\App\Services\AvailabilityService::class)
+            ->hasOverlappingBookingsCurrentRead(
+                $space,
+                $booking->start_time,
+                $booking->end_time,
+                (int) $booking->id,
+            );
         $payment = Payment::query()->lockForUpdate()->find((int) $paymentId);
 
         if (! $payment || ! $booking
@@ -389,17 +408,7 @@ class StripeWebhookService
         // is routed to review instead of being treated as a fresh capture.
         $confirmedBookingOverlap = false;
         if ($booking->status === BookingStatus::Confirmed && $payment->status === PaymentStatus::Pending) {
-            $confirmedBookingOverlap = Booking::query()
-                ->where('space_id', $space->id)
-                ->whereKeyNot($booking->id)
-                ->whereIn('status', [
-                    BookingStatus::PendingPayment->value,
-                    BookingStatus::PendingStaffApproval->value,
-                    BookingStatus::Confirmed->value,
-                ])
-                ->where('start_time', '<', $booking->end_time)
-                ->where('end_time', '>', $booking->start_time)
-                ->exists();
+            $confirmedBookingOverlap = $hasBookingOverlap;
 
             $priorRefundOperation = RefundOperation::query()
                 ->where('payment_id', $payment->id)
@@ -532,17 +541,7 @@ class StripeWebhookService
 
         // The shared lock helper has already serialized availability decisions
         // with BookingService::createBooking (Space -> Booking -> Payment).
-        $overlap = $confirmedBookingOverlap || Booking::query()
-            ->where('space_id', $space->id)
-            ->whereKeyNot($booking->id)
-            ->whereIn('status', [
-                BookingStatus::PendingPayment->value,
-                BookingStatus::PendingStaffApproval->value,
-                BookingStatus::Confirmed->value,
-            ])
-            ->where('start_time', '<', $booking->end_time)
-            ->where('end_time', '>', $booking->start_time)
-            ->exists();
+        $overlap = $confirmedBookingOverlap || $hasBookingOverlap;
 
         $canActivate = $timing['classification'] === 'provider_success_event_before_or_at_expiry'
             && $booking->status === BookingStatus::PendingPayment

@@ -45,6 +45,7 @@ class BookingWebFlowMySqlTest extends LaravelTestCase
             'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
+            'database.connections.mysql.unix_socket' => '',
         ]);
         DB::purge('mysql');
 
@@ -121,6 +122,168 @@ class BookingWebFlowMySqlTest extends LaravelTestCase
             ->assertSessionHasErrors('slot');
 
         $this->assertSame($before, Booking::query()->count());
+    }
+
+    public function test_booking_service_uses_current_read_and_pending_payment_blocks_overlap(): void
+    {
+        [$customer, $space] = $this->makeCustomerAndSpace();
+        $start = now()->addDays(3)->startOfDay()->setTime(10, 0);
+        Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $start,
+            'end_time' => $start->copy()->addHour(),
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $overlapSql = null;
+        DB::listen(function ($query) use (&$overlapSql): void {
+            $sql = strtolower($query->sql);
+            if (str_contains($sql, 'from `bookings`') && str_contains($sql, 'for update')) {
+                $overlapSql = $query->sql;
+            }
+        });
+
+        try {
+            app(BookingService::class)->createBooking($customer, [
+                'space_id' => $space->id,
+                'start_time' => $start->toDateTimeString(),
+                'end_time' => $start->copy()->addHour()->toDateTimeString(),
+            ]);
+            $this->fail('A pending_payment booking must block an overlapping booking.');
+        } catch (\DomainException $exception) {
+            $this->assertSame('Space is not available', $exception->getMessage());
+        }
+
+        $this->assertNotNull($overlapSql, 'Expected the overlap check to execute as SELECT ... FOR UPDATE.');
+        $this->assertStringContainsString('for update', strtolower($overlapSql));
+        $this->assertSame(1, Booking::query()->where('space_id', $space->id)->count());
+    }
+
+    public function test_availability_request_expires_only_due_safe_bookings_for_the_requested_space_and_date(): void
+    {
+        [$customer, $space] = $this->makeCustomerAndSpace();
+        $date = now()->addDays(3)->toDateString();
+        $expiredStart = $date.' 08:00:00';
+        $expired = Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $expiredStart,
+            'end_time' => $date.' 09:00:00',
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->subSecond(),
+        ]);
+        $notDue = Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $date.' 09:00:00',
+            'end_time' => $date.' 10:00:00',
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+
+        $slots = app(\App\Services\AvailabilityService::class)->getSlots($space->id, $date);
+
+        $this->assertSame(BookingStatus::Expired, $expired->fresh()->status);
+        $this->assertSame(BookingStatus::PendingPayment, $notDue->fresh()->status);
+        $this->assertTrue(collect($slots)->firstWhere('time', '08:00')['available']);
+        $this->assertFalse(collect($slots)->firstWhere('time', '09:00')['available']);
+    }
+
+    public function test_booking_creation_on_demand_expires_safe_overlap_before_locked_current_read(): void
+    {
+        [$customer, $space] = $this->makeCustomerAndSpace();
+        $date = now()->addDays(4)->toDateString();
+        $old = Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $date.' 10:00:00',
+            'end_time' => $date.' 11:00:00',
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->subSecond(),
+        ]);
+
+        $created = app(BookingService::class)->createBooking($customer, [
+            'space_id' => $space->id,
+            'start_time' => $date.' 10:00:00',
+            'end_time' => $date.' 11:00:00',
+        ]);
+
+        $this->assertSame(BookingStatus::Expired, $old->fresh()->status);
+        $this->assertSame(BookingStatus::PendingPayment, $created->fresh()->status);
+        $this->assertSame(2, Booking::query()->where('space_id', $space->id)->count());
+    }
+
+    public function test_reschedule_current_read_locks_overlap_before_payment(): void
+    {
+        [$customer, $space] = $this->makeCustomerAndSpace();
+        $firstStart = now()->addDays(3)->startOfDay()->setTime(10, 0);
+        $secondStart = $firstStart->copy()->addHours(2);
+        $first = Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $firstStart,
+            'end_time' => $firstStart->copy()->addHour(),
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+        Booking::query()->create([
+            'user_id' => $customer->id,
+            'space_id' => $space->id,
+            'start_time' => $secondStart,
+            'end_time' => $secondStart->copy()->addHour(),
+            'total_amount' => '12.50',
+            'currency' => 'USD',
+            'status' => BookingStatus::PendingPayment,
+            'expires_at' => now()->addMinutes(10),
+        ]);
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $queries[] = strtolower($query->sql);
+        });
+
+        try {
+            app(BookingService::class)->updateBooking($customer, $first->id, [
+                'start_time' => $secondStart->copy()->addMinutes(30),
+                'end_time' => $secondStart->copy()->addMinutes(90),
+            ]);
+            $this->fail('A reschedule overlapping a pending_payment booking must be rejected.');
+        } catch (\DomainException $exception) {
+            $this->assertSame('This time slot is already booked', $exception->getMessage());
+        }
+
+        $overlapReadIndex = null;
+        $paymentLockIndex = null;
+        foreach ($queries as $index => $sql) {
+            if ($overlapReadIndex === null
+                && str_contains($sql, 'from `bookings`')
+                && str_contains($sql, '`space_id`')
+                && str_contains($sql, '`start_time`')
+                && str_contains($sql, 'for update')) {
+                $overlapReadIndex = $index;
+            }
+            if ($paymentLockIndex === null
+                && str_contains($sql, 'from `payments`')
+                && str_contains($sql, 'for update')) {
+                $paymentLockIndex = $index;
+            }
+        }
+
+        $this->assertNotNull($overlapReadIndex, 'Expected rescheduling to use a locked current overlap read.');
+        $this->assertNotNull($paymentLockIndex, 'Expected the reschedule path to inspect Payment under lock.');
+        $this->assertLessThan($paymentLockIndex, $overlapReadIndex, 'Overlap Booking rows must be read/locked before Payment.');
+        $this->assertSame($firstStart->toDateTimeString(), $first->fresh()->start_time->toDateTimeString());
     }
 
     public function test_guest_is_redirected_to_web_login_before_booking(): void

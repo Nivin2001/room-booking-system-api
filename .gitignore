@@ -36,6 +36,7 @@
 /debug_phpunit_replica.php
 /debug_test_env.php
 /vendor
+/isrgrootx1.pem.txt
 Homestead.json
 Homestead.yaml
 Thumbs.db

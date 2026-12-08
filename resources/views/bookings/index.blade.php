@@ -73,6 +73,7 @@
                                         @if ($booking->payment)
                                             <div class="col-sm-6">حالة الدفع:
                                                 <x-status-badge :status="$booking->payment->status" kind="payment" />
+                                                <x-payment-provider-note :provider="$booking->payment->provider" class="ms-1" />
                                             </div>
                                         @else
                                             <div class="col-sm-6">حالة الدفع: <strong class="text-dark">لم يبدأ الدفع</strong></div>

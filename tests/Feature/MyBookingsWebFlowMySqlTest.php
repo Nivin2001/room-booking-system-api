@@ -119,7 +119,8 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
     public function test_booking_and_payment_statuses_are_shown_separately(): void
     {
         [$customer, $booking] = $this->makeBooking(BookingStatus::PendingPayment);
-        $this->makePayment($booking, PaymentStatus::Failed);
+        $payment = $this->makePayment($booking, PaymentStatus::Failed);
+        $payment->update(['provider' => 'demo']);
 
         $this->actingAs($customer, 'web')
             ->get(route('customer.bookings.index'))
@@ -127,7 +128,16 @@ class MyBookingsWebFlowMySqlTest extends LaravelTestCase
             ->assertSee('حالة الحجز:')
             ->assertSee('بانتظار الدفع')
             ->assertSee('حالة الدفع:')
-            ->assertSee('فشل الدفع');
+            ->assertSee('فشل الدفع')
+            ->assertSee('بيانات دفع تجريبية · ليست تحصيلًا فعليًا');
+
+        $this->get(route('customer.bookings.show', $booking->id))
+            ->assertOk()
+            ->assertSee('بيانات دفع تجريبية · ليست تحصيلًا فعليًا');
+
+        $this->get(route('spaces.bookings.confirmation', $booking->id))
+            ->assertOk()
+            ->assertSee('بيانات دفع تجريبية · ليست تحصيلًا فعليًا');
     }
 
     public function test_checkout_button_appears_only_for_an_eligible_owned_booking(): void

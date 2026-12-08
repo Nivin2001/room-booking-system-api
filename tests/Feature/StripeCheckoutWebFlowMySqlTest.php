@@ -62,6 +62,7 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
             'database.connections.mysql.host' => 'localhost',
             'database.connections.mysql.database' => 'room_booking_refund_test',
             'database.connections.mysql.url' => null,
+            'database.connections.mysql.unix_socket' => '',
             'session.driver' => 'array',
             'cache.default' => 'array',
             'services.stripe.secret' => 'sk_test_checkout_fake',
@@ -256,6 +257,45 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
         $this->assertSame(BookingStatus::PendingPayment, $booking->fresh()->status);
         $this->assertSame(0, DB::table('payment_transactions')->where('payment_id', $payment->id)->count());
         $this->assertNull(DB::table('webhook_logs')->where('event_id', $event->id)->value('processed_at'));
+    }
+
+    public function test_demo_mode_rejects_live_stripe_key_before_checkout_writes_or_provider_calls(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        config(['demo.enabled' => true, 'services.stripe.secret' => 'sk_live_test_placeholder']);
+
+        try {
+            $fake->createCheckoutSession($booking, $this->checkoutRequestKey());
+            $this->fail('Demo Mode must reject a live Stripe key before creating checkout records.');
+        } catch (\DomainException $exception) {
+            $this->assertSame('Demo Mode requires Stripe Test Mode credentials.', $exception->getMessage());
+        }
+
+        $this->assertSame(0, $fake->created);
+        $this->assertSame(0, Payment::query()->where('booking_id', $booking->id)->count());
+        $this->assertSame(0, $this->attemptsForBooking($booking)->count());
+    }
+
+    public function test_demo_mode_rejects_live_or_unmarked_webhooks_before_financial_writes(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $payment = $this->makePayment($booking, PaymentStatus::Processing);
+        $liveEvent = $this->successfulCheckoutEvent($booking, $payment, 'evt_demo_live_blocked', now());
+        $liveEvent->livemode = true;
+        config(['demo.enabled' => true]);
+
+        $response = app(StripeWebhookService::class)->processEvent($liveEvent, [], now());
+
+        $this->assertSame(400, $response->getStatusCode());
+        $this->assertFalse(\App\Models\WebhookLog::query()->where('event_id', $liveEvent->id)->exists());
+        $this->assertSame(PaymentStatus::Processing, $payment->fresh()->status);
+        $this->assertSame(BookingStatus::PendingPayment, $booking->fresh()->status);
+
+        $unmarkedEvent = $this->successfulCheckoutEvent($booking, $payment, 'evt_demo_unmarked_blocked', now());
+        $unmarkedResponse = app(StripeWebhookService::class)->processEvent($unmarkedEvent, [], now());
+        $this->assertSame(400, $unmarkedResponse->getStatusCode());
+        $this->assertFalse(\App\Models\WebhookLog::query()->where('event_id', $unmarkedEvent->id)->exists());
     }
 
     public function test_non_pending_booking_cannot_start_checkout(): void
@@ -554,6 +594,8 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
 
         $this->assertSame(BookingStatus::PendingPayment, $booking->fresh()->status);
         $this->assertSame(PaymentStatus::Processing, $payment->fresh()->status);
+        $slots = app(AvailabilityService::class)->getSlots($booking->space_id, $booking->start_time->toDateString());
+        $this->assertNotEmpty(collect($slots)->where('available', false));
         $this->assertFalse(app(AvailabilityService::class)->isAvailable($booking->space_id, $booking->start_time, $booking->end_time));
 
         $output = new BufferedOutput;
@@ -584,6 +626,8 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
 
         Artisan::call('bookings:expire');
         $this->assertSame(BookingStatus::PendingPayment, $booking->fresh()->status);
+        $slots = app(AvailabilityService::class)->getSlots($booking->space_id, $booking->start_time->toDateString());
+        $this->assertNotEmpty(collect($slots)->where('available', false));
         $this->assertFalse(app(AvailabilityService::class)->isAvailable($booking->space_id, $booking->start_time, $booking->end_time));
 
         $output = new BufferedOutput;
@@ -1379,6 +1423,43 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
             PaymentTransaction::query()->where('payment_id', $payment->id)->firstOrFail()->meta,
             'stripe_success_timing.classification',
         ));
+    }
+
+    public function test_checkout_webhook_uses_overlap_current_read_before_locking_payment(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $payment = $this->makePayment($booking, PaymentStatus::Processing);
+        $event = $this->successfulCheckoutEvent($booking, $payment, 'evt_current_read_order_'.$payment->id, now());
+        $queries = [];
+        DB::listen(function ($query) use (&$queries): void {
+            $queries[] = strtolower($query->sql);
+        });
+
+        $response = app(StripeWebhookService::class)->processEvent($event, [], now());
+
+        $overlapReadIndex = null;
+        $paymentLockIndex = null;
+        foreach ($queries as $index => $sql) {
+            if ($overlapReadIndex === null
+                && str_contains($sql, 'from `bookings`')
+                && str_contains($sql, '`space_id`')
+                && str_contains($sql, '`start_time`')
+                && str_contains($sql, 'for update')) {
+                $overlapReadIndex = $index;
+            }
+            if ($paymentLockIndex === null
+                && str_contains($sql, 'from `payments`')
+                && str_contains($sql, 'for update')) {
+                $paymentLockIndex = $index;
+            }
+        }
+
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertNotNull($overlapReadIndex, 'Expected the webhook conflict check to issue a locked current read.');
+        $this->assertNotNull($paymentLockIndex, 'Expected the webhook to lock its Payment row.');
+        $this->assertLessThan($paymentLockIndex, $overlapReadIndex, 'Overlap Booking rows must be read/locked before Payment.');
+        $this->assertSame(BookingStatus::PendingStaffApproval, $booking->fresh()->status);
+        $this->assertSame(PaymentStatus::Paid, $payment->fresh()->status);
     }
 
     public function test_payment_completed_after_deadline_expires_pending_booking_and_reserves_one_refund(): void

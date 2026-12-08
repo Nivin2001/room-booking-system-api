@@ -97,6 +97,16 @@ class AppServiceProvider extends ServiceProvider
             ];
         });
 
+        RateLimiter::for('demo-start', function (Request $request): array {
+            $ip = $request->ip() ?: 'unknown';
+            $sessionId = $request->hasSession() ? $request->session()->getId() : 'no-session';
+
+            return [
+                Limit::perMinute(1)->by('demo-start:session:'.hash('sha256', $sessionId)),
+                Limit::perHour(5)->by('demo-start:ip:'.hash('sha256', $ip)),
+            ];
+        });
+
 
     }
 }

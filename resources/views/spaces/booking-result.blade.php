@@ -37,7 +37,7 @@
                     <div class="d-flex justify-content-between gap-3 py-2"><span class="text-secondary">الحالة</span><strong>{{ $statusLabels[$booking->status->value] ?? $booking->status->value }}</strong></div>
                     <div class="d-flex justify-content-between gap-3 py-2"><span class="text-secondary">الإجمالي</span><strong>{{ number_format((float) $booking->total_amount, 2) }} {{ $booking->currency ?? 'USD' }}</strong></div>
                     @if ($booking->payment)
-                        <div class="d-flex justify-content-between gap-3 py-2"><span class="text-secondary">حالة الدفع</span><strong>{{ $paymentStatusLabels[$booking->payment->status->value] ?? $booking->payment->status->value }}</strong></div>
+                        <div class="d-flex justify-content-between gap-3 py-2"><span class="text-secondary">حالة الدفع</span><strong>{{ $paymentStatusLabels[$booking->payment->status->value] ?? $booking->payment->status->value }}</strong> <x-payment-provider-note :provider="$booking->payment->provider" /></div>
                     @endif
                 </div>
                 @if ($booking->status === \App\Enums\BookingStatus::PendingPayment)

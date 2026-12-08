@@ -7,6 +7,9 @@ use App\Models\Booking;
 use App\Models\Space;
 use DateTimeInterface;
 use DomainException;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Facades\DB;
+use LogicException;
 use Illuminate\Support\Carbon;
 
 class AvailabilityService
@@ -28,6 +31,7 @@ class AvailabilityService
         }
 
         [$opening, $closing] = $this->operatingBounds($space, $localDate->toDateString(), $timezone);
+        app(PendingBookingExpiryService::class)->expireDueForSpace($space->id, $opening, $closing);
         $now = Carbon::now($timezone);
         $slots = [];
 
@@ -92,27 +96,106 @@ class AvailabilityService
     ): bool {
         $space = Space::query()->findOrFail($spaceId);
 
+        return $this->isAvailableForSpace($space, $start, $end, $excludeBookingId, false);
+    }
+
+    /**
+     * Availability check for a booking mutation after the caller has locked
+     * the Space row. The overlap query is a locking/current read on the same
+     * connection and transaction, so a transaction that waited on the Space
+     * lock sees the booking committed by the transaction ahead of it.
+     */
+    public function isAvailableForBooking(
+        Space $lockedSpace,
+        mixed $start,
+        mixed $end,
+        ?int $excludeBookingId = null,
+    ): bool {
+        $connectionName = $lockedSpace->getConnectionName() ?: config('database.default');
+
+        if (DB::connection($connectionName)->transactionLevel() < 1) {
+            throw new LogicException('Booking availability current reads require an active transaction.');
+        }
+
+        return $this->isAvailableForSpace($lockedSpace, $start, $end, $excludeBookingId, true);
+    }
+
+    /**
+     * Return whether a locked Space has an overlapping booking using a
+     * current read. Callers must already hold the Space row lock and remain
+     * in the same transaction; the Space lock serializes empty-range checks.
+     */
+    public function hasOverlappingBookingsCurrentRead(
+        Space $lockedSpace,
+        DateTimeInterface $start,
+        DateTimeInterface $end,
+        ?int $excludeBookingId = null,
+    ): bool {
+        $connectionName = $lockedSpace->getConnectionName() ?: config('database.default');
+
+        if (DB::connection($connectionName)->transactionLevel() < 1) {
+            throw new LogicException('Booking overlap current reads require an active transaction.');
+        }
+
+        return $this->overlappingBookingsQuery(
+            $lockedSpace,
+            $start->format('Y-m-d H:i:s'),
+            $end->format('Y-m-d H:i:s'),
+            $excludeBookingId,
+            $connectionName,
+        )->lockForUpdate()->first(['id']) !== null;
+    }
+
+    private function isAvailableForSpace(
+        Space $space,
+        mixed $start,
+        mixed $end,
+        ?int $excludeBookingId,
+        bool $lockOverlappingBookings,
+    ): bool {
         try {
             [$start, $end] = $this->validateTimeRange($space, $start, $end);
         } catch (DomainException|\InvalidArgumentException $exception) {
             return false;
         }
 
-        $query = Booking::query()
+        if ($lockOverlappingBookings) {
+            return ! $this->hasOverlappingBookingsCurrentRead($space, $start, $end, $excludeBookingId);
+        }
+
+        $connectionName = $space->getConnectionName() ?: config('database.default');
+
+        return ! $this->overlappingBookingsQuery(
+            $space,
+            $start->format('Y-m-d H:i:s'),
+            $end->format('Y-m-d H:i:s'),
+            $excludeBookingId,
+            $connectionName,
+        )->exists();
+    }
+
+    private function overlappingBookingsQuery(
+        Space $space,
+        string $start,
+        string $end,
+        ?int $excludeBookingId,
+        string $connectionName,
+    ): Builder {
+        $query = Booking::on($connectionName)
             ->where('space_id', $space->id)
             ->whereIn('status', [
                 BookingStatus::PendingPayment->value,
                 BookingStatus::PendingStaffApproval->value,
                 BookingStatus::Confirmed->value,
             ])
-            ->where('start_time', '<', $end->format('Y-m-d H:i:s'))
-            ->where('end_time', '>', $start->format('Y-m-d H:i:s'));
+            ->where('start_time', '<', $end)
+            ->where('end_time', '>', $start);
 
         if ($excludeBookingId !== null) {
             $query->where('id', '<>', $excludeBookingId);
         }
 
-        return ! $query->exists();
+        return $query;
     }
 
     private function parseDate(string $date, string $timezone): ?Carbon

@@ -43,7 +43,8 @@ class WebAuthController extends Controller
         }
 
         $user = $guard->user();
-        if (! $user || ! in_array($user->role, ['customer', 'staff', 'admin'], true)) {
+        if (! $user || ! in_array($user->role, ['customer', 'staff', 'admin'], true)
+            || (config('demo.enabled') && ! $user->isDemoOwner())) {
             $guard->logout();
             $request->session()->regenerate();
 

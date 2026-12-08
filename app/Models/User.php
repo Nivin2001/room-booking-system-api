@@ -22,6 +22,28 @@ class User extends Authenticatable implements MustVerifyEmailContract
         $this->notify(new VerifyEmailNotification());
     }
 
+    public function isDemoAccount(): bool
+    {
+        if (! config('demo.enabled')) {
+            return false;
+        }
+
+        $email = strtolower((string) $this->email);
+
+        return str_starts_with($email, 'demo-')
+            && str_ends_with($email, '@'.strtolower((string) config('demo.account_email_domain')));
+    }
+
+    public function isDemoOwner(): bool
+    {
+        $ownerEmail = strtolower(trim((string) config('demo.owner_email')));
+
+        return config('demo.enabled')
+            && $this->role === 'admin'
+            && $ownerEmail !== ''
+            && hash_equals($ownerEmail, strtolower(trim((string) $this->email)));
+    }
+
     /**
      * The attributes that are mass assignable.
      *

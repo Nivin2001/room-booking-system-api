@@ -7,6 +7,8 @@ use App\Enums\CheckoutAttemptStatus;
 use App\Enums\PaymentStatus;
 use App\Models\Booking;
 use App\Models\Payment;
+use DateTimeInterface;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 
@@ -55,6 +57,60 @@ class PendingBookingExpiryService
 
             return ['state' => 'expired', 'reason' => null];
         }, 3);
+    }
+
+    /**
+     * Opportunistically expire only safe, overdue bookings overlapping one
+     * requested space/range. Each candidate uses the same locked path as the
+     * scheduled command. This method never contacts Stripe.
+     *
+     * @return array{examined:int,expired:int,deferred:int,skipped:int}
+     */
+    public function expireDueForSpace(
+        int $spaceId,
+        DateTimeInterface $rangeStart,
+        DateTimeInterface $rangeEnd,
+        int $limit = 100,
+    ): array {
+        if ($limit < 1 || $limit > 100) {
+            throw new \InvalidArgumentException('On-demand expiry limit must be between 1 and 100.');
+        }
+
+        $heldAttemptStatuses = $this->heldAttemptStatuses();
+        $reviewablePaymentStatuses = [
+            PaymentStatus::Processing->value,
+            PaymentStatus::Paid->value,
+            PaymentStatus::Refunded->value,
+            PaymentStatus::PartiallyRefunded->value,
+            PaymentStatus::Disputed->value,
+        ];
+
+        $candidateIds = Booking::query()
+            ->where('space_id', $spaceId)
+            ->where('status', BookingStatus::PendingPayment)
+            ->whereNotNull('expires_at')
+            ->where('expires_at', '<=', now())
+            ->where('start_time', '<', $rangeEnd->format('Y-m-d H:i:s'))
+            ->where('end_time', '>', $rangeStart->format('Y-m-d H:i:s'))
+            // Avoid repeatedly taking locks for cases already known to need
+            // recovery/review. expireIfSafe rechecks under lock for races.
+            ->whereDoesntHave('payment', function (Builder $query) use ($heldAttemptStatuses, $reviewablePaymentStatuses): void {
+                $query->whereIn('status', $reviewablePaymentStatuses)
+                    ->orWhereHas('checkoutAttempts', fn (Builder $attempts) => $attempts->whereIn('status', $heldAttemptStatuses));
+            })
+            ->orderBy('expires_at')
+            ->orderBy('id')
+            ->limit($limit)
+            ->pluck('id');
+
+        $summary = ['examined' => 0, 'expired' => 0, 'deferred' => 0, 'skipped' => 0];
+        foreach ($candidateIds as $bookingId) {
+            $summary['examined']++;
+            $result = $this->expireIfSafe((int) $bookingId);
+            $summary[$result['state']]++;
+        }
+
+        return $summary;
     }
 
     /**
