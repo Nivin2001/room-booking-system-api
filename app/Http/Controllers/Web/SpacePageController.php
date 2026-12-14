@@ -36,9 +36,10 @@ class SpacePageController extends Controller
                 'search' => $filters['q'] ?? '',
             ]);
         } catch (QueryException $exception) {
-            Log::warning('Public space listing could not be loaded.', [
-                'exception' => class_basename($exception),
-            ]);
+            Log::warning(
+                'Public space listing could not be loaded.',
+                $this->queryExceptionDiagnosticContext($exception),
+            );
 
             return response()->view('spaces.unavailable', [], 503);
         }
@@ -60,5 +61,29 @@ class SpacePageController extends Controller
         }
 
         return view('spaces.show', compact('space'));
+    }
+
+    /**
+     * Return allowlisted database diagnostics without exception messages or bindings.
+     */
+    private function queryExceptionDiagnosticContext(QueryException $exception): array
+    {
+        $errorInfo = $exception->errorInfo ?? [];
+        $sqlState = $errorInfo[0] ?? $exception->getCode();
+        $driverCode = $errorInfo[1] ?? null;
+
+        if (is_string($driverCode) && ctype_digit($driverCode)) {
+            $driverCode = (int) $driverCode;
+        }
+
+        return [
+            'exception' => class_basename($exception),
+            'sqlstate' => is_string($sqlState) && preg_match('/^[A-Z0-9]{5}$/i', $sqlState)
+                ? strtoupper($sqlState)
+                : null,
+            'database_error_code' => is_int($driverCode) ? $driverCode : null,
+            'connection' => $exception->getConnectionName(),
+            'sql_template' => $exception->getSql(),
+        ];
     }
 }
