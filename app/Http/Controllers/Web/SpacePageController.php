@@ -84,6 +84,63 @@ class SpacePageController extends Controller
             'database_error_code' => is_int($driverCode) ? $driverCode : null,
             'connection' => $exception->getConnectionName(),
             'sql_template' => $exception->getSql(),
+            'driver_message' => $this->safeDriverMessage($exception),
         ];
+    }
+
+    private function safeDriverMessage(QueryException $exception): string
+    {
+        $previous = $exception->getPrevious();
+        $previousErrorInfo = $previous instanceof \PDOException
+            ? ($previous->errorInfo ?? null)
+            : null;
+        $message = is_array($previousErrorInfo) && is_string($previousErrorInfo[2] ?? null)
+            ? $previousErrorInfo[2]
+            : null;
+
+        if (! is_string($message) || trim($message) === '') {
+            return 'Database driver error details unavailable.';
+        }
+
+        $message = preg_replace(
+            '~\b(?:mysql|mariadb|pgsql|postgres(?:ql)?|redis|rediss)://[^\s]+~i',
+            '[connection-url-redacted]',
+            $message,
+        ) ?? '';
+        $message = preg_replace(
+            '~\b[^\s/:@]+:[^\s/@]+@[^\s]+~',
+            '[connection-credentials-redacted]',
+            $message,
+        ) ?? '';
+        $message = preg_replace(
+            '~\b(?:password|passwd|pwd|username|user|token|secret|api[_-]?key|authorization)\b\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;&]+)~i',
+            '[credential-redacted]',
+            $message,
+        ) ?? '';
+
+        foreach ($exception->getBindings() as $binding) {
+            if (! is_scalar($binding) || (string) $binding === '') {
+                continue;
+            }
+
+            $value = (string) $binding;
+            $message = str_ireplace($value, '[binding-redacted]', $message);
+
+            $unwrappedValue = trim($value, '%_');
+            if ($unwrappedValue !== '' && $unwrappedValue !== $value) {
+                $message = str_ireplace($unwrappedValue, '[binding-redacted]', $message);
+            }
+        }
+
+        $message = preg_replace('/[\x00-\x1F\x7F]+/u', ' ', $message) ?? '';
+        $message = trim($message);
+
+        if ($message === '') {
+            return 'Database driver error details unavailable.';
+        }
+
+        return function_exists('mb_substr')
+            ? mb_substr($message, 0, 500)
+            : substr($message, 0, 500);
     }
 }
