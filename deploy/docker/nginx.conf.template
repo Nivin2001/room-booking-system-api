@@ -3,6 +3,23 @@ map $http_x_forwarded_proto $fastcgi_https {
     https on;
 }
 
+map "$request_method:$request_uri" $session_cookie_diag_request {
+    default 0;
+    ~^GET:/register(?:\?.*)?$ 1;
+}
+
+map $upstream_http_set_cookie $session_cookie_diag_upstream_cookie {
+    "" 0;
+    default 1;
+}
+
+map $sent_http_set_cookie $session_cookie_diag_sent_cookie {
+    "" 0;
+    default 1;
+}
+
+log_format session_cookie_diag 'upstream_cookie=$session_cookie_diag_upstream_cookie sent_cookie=$session_cookie_diag_sent_cookie';
+
 server {
     listen 0.0.0.0:${PORT} default_server;
     server_name _;
@@ -12,6 +29,7 @@ server {
     server_tokens off;
     client_max_body_size 10m;
     access_log /dev/stdout;
+    access_log /dev/stdout session_cookie_diag if=$session_cookie_diag_request;
     error_log /dev/stderr warn;
 
     location / {
