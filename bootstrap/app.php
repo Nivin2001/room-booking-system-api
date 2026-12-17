@@ -13,6 +13,12 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         //
+        $middleware->prepend(\App\Http\Middleware\SessionCookieResponseProbe::class);
+        $middleware->web(replace: [
+            \Illuminate\Session\Middleware\StartSession::class
+                => \App\Http\Middleware\SessionDiagnosticsStartSession::class,
+        ]);
+
          $middleware->alias([
         'role' => \App\Http\Middleware\RoleMiddleware::class,
         'demo' => \App\Http\Middleware\DemoModeMiddleware::class,
