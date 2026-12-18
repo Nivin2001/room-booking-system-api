@@ -18,7 +18,7 @@ map $sent_http_set_cookie $session_cookie_diag_sent_cookie {
     default 1;
 }
 
-log_format session_cookie_diag 'upstream_cookie=$session_cookie_diag_upstream_cookie sent_cookie=$session_cookie_diag_sent_cookie';
+log_format session_cookie_diag 'request_id=$request_id upstream_cookie=$session_cookie_diag_upstream_cookie sent_cookie=$session_cookie_diag_sent_cookie';
 
 server {
     listen 0.0.0.0:${PORT} default_server;
@@ -43,6 +43,7 @@ server {
         fastcgi_param DOCUMENT_ROOT $realpath_root;
         fastcgi_param HTTPS $fastcgi_https if_not_empty;
         fastcgi_param HTTP_X_FORWARDED_PROTO $http_x_forwarded_proto;
+        fastcgi_param SESSION_DIAG_REQUEST_ID $request_id;
         fastcgi_param HTTP_PROXY "";
         fastcgi_read_timeout 90s;
     }

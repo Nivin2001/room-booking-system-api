@@ -124,6 +124,86 @@ class SessionDiagnosticsBestEffortLoggingTest extends TestCase
         $this->assertSame($response, $result);
     }
 
+    public function test_cookie_probe_logs_nginx_request_id_and_normal_pipeline_state(): void
+    {
+        $entries = [];
+        $logger = Mockery::mock(LoggerInterface::class);
+        $logger->shouldReceive('info')->zeroOrMoreTimes()->andReturnUsing(
+            function (string $message, array $context = []) use (&$entries): void {
+                if ($message === 'temporary_session_diagnostic') {
+                    $entries[] = $context;
+                }
+            },
+        );
+        Log::swap($logger);
+
+        $requestId = '0123456789abcdef0123456789abcdef';
+        $request = Request::create('/register', 'GET', [], [], [], [
+            'SESSION_DIAG_REQUEST_ID' => $requestId,
+            'HTTP_SESSION_DIAG_REQUEST_ID' => 'client-controlled-value',
+        ]);
+        $response = new Response('synthetic response');
+
+        $result = (new SessionCookieResponseProbe)->handle($request, fn () => $response);
+
+        $this->assertSame($response, $result);
+        $startedEntries = array_values(array_filter(
+            $entries,
+            fn (array $entry) => ($entry['stage'] ?? null) === 'middleware_pipeline_started',
+        ));
+        $completedEntries = array_values(array_filter(
+            $entries,
+            fn (array $entry) => ($entry['stage'] ?? null) === 'middleware_pipeline_completed',
+        ));
+        $this->assertCount(1, $startedEntries);
+        $this->assertSame('not_completed', $startedEntries[0]['middleware_pipeline_returned']);
+        $this->assertCount(1, $completedEntries);
+        $this->assertSame('returned_normally', $completedEntries[0]['middleware_pipeline_returned']);
+
+        foreach ($entries as $entry) {
+            $this->assertSame($requestId, $entry['request_id'] ?? null);
+            $this->assertArrayNotHasKey('cookie', $entry);
+            $this->assertArrayNotHasKey('session_id', $entry);
+        }
+    }
+
+    public function test_cookie_probe_marks_pipeline_exception_and_rethrows_same_exception(): void
+    {
+        $entries = [];
+        $logger = Mockery::mock(LoggerInterface::class);
+        $logger->shouldReceive('info')->zeroOrMoreTimes()->andReturnUsing(
+            function (string $message, array $context = []) use (&$entries): void {
+                if ($message === 'temporary_session_diagnostic') {
+                    $entries[] = $context;
+                }
+            },
+        );
+        Log::swap($logger);
+
+        $requestId = 'fedcba9876543210fedcba9876543210';
+        $request = Request::create('/register', 'GET', [], [], [], [
+            'SESSION_DIAG_REQUEST_ID' => $requestId,
+        ]);
+        $expected = new RuntimeException('synthetic downstream failure');
+
+        try {
+            (new SessionCookieResponseProbe)->handle($request, function () use ($expected): never {
+                throw $expected;
+            });
+            $this->fail('Expected the downstream exception to be rethrown.');
+        } catch (Throwable $actual) {
+            $this->assertSame($expected, $actual);
+        }
+
+        $failureEntries = array_values(array_filter(
+            $entries,
+            fn (array $entry) => ($entry['stage'] ?? null) === 'web_response_pipeline_failed',
+        ));
+        $this->assertCount(1, $failureEntries);
+        $this->assertSame('threw_exception', $failureEntries[0]['middleware_pipeline_returned']);
+        $this->assertSame($requestId, $failureEntries[0]['request_id']);
+    }
+
     public function test_session_start_and_save_continue_when_logger_throws(): void
     {
         $this->installThrowingLogger();
