@@ -108,9 +108,17 @@ class StaffBookingPageController
         try {
             $result = $this->approvalService->reject($booking->id, $validated['idempotency_key'], $validated['reason']);
             $refundStatus = $result->getAttribute('refund_operation_status');
+            if (in_array($refundStatus, [RefundOperationStatus::Failed->value, RefundOperationStatus::Canceled->value], true)) {
+                return redirect()->route('staff.bookings.show', $booking->id)
+                    ->with('payment_notice', 'لم ينجح الاسترداد، ولم يتم رفض الحجز. يرجى مراجعة حالة الدفع قبل المحاولة مجددًا.');
+            }
             if (in_array($refundStatus, [RefundOperationStatus::Processing->value, RefundOperationStatus::Unknown->value, RefundOperationStatus::Pending->value, RefundOperationStatus::RequiresAction->value], true)) {
                 return redirect()->route('staff.bookings.show', $booking->id)
                     ->with('payment_notice', 'طلب الرفض ينتظر حسم نتيجة الاسترداد؛ بقي الحجز بانتظار الموافقة حتى تتأكد النتيجة.');
+            }
+            if ($refundStatus !== RefundOperationStatus::Succeeded->value) {
+                return redirect()->route('staff.bookings.show', $booking->id)
+                    ->with('payment_notice', 'لم تتأكد نتيجة الاسترداد بعد. يرجى مراجعة حالة الحجز والدفع.');
             }
             return redirect()->route('staff.bookings.show', $booking->id)->with('auth_notice', 'تم رفض الحجز بعد تأكيد نتيجة الاسترداد.');
         } catch (\Throwable $exception) {
