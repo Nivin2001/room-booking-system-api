@@ -7,6 +7,7 @@ use App\Services\stripe\StripeCheckoutService;
 use App\Services\BookingService;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
@@ -82,14 +83,38 @@ class MyBookingsPageController
                 $validated['idempotency_key'],
             );
             $status = $result->getAttribute('refund_operation_status');
+            if (in_array($status, ['failed', 'canceled'], true)) {
+                return redirect()->route('customer.bookings.show', $booking)
+                    ->withErrors(['cancellation' => 'لم يكتمل الاسترداد، ولم يتم تأكيد إلغاء الحجز. يرجى مراجعة حالة الدفع أو التواصل مع الدعم.']);
+            }
             $notice = in_array($status, ['unknown', 'processing', 'pending', 'requires_action'], true)
                 ? 'طلب الإلغاء محفوظ، لكن نتيجة الاسترداد لم تُحسم بعد. لا تعاود المحاولة بمفتاح جديد.'
                 : 'تم تسجيل طلب الإلغاء.';
 
             return redirect()->route('customer.bookings.show', $booking)->with('payment_notice', $notice);
         } catch (\Throwable $exception) {
+            $message = $exception instanceof \DomainException ? match ($exception->getMessage()) {
+                'Cannot cancel a past or ongoing booking.' => 'لا يمكن إلغاء الحجز بعد بدء الموعد.',
+                'Customer cancellation is not allowed while staff approval is pending.' => 'إلغاء الحجوزات بانتظار موافقة الموظف غير متاح.',
+                'Booking is already cancelled.' => 'تم إلغاء الحجز مسبقًا.',
+                'This booking cannot be cancelled in its current state.' => 'لا يمكن إلغاء الحجز في حالته الحالية.',
+                default => null,
+            } : null;
+
+            if ($message === null) {
+                try {
+                    Log::error('Customer booking cancellation failed.', [
+                        'booking_id' => $booking,
+                        'exception_type' => get_class($exception),
+                    ]);
+                } catch (\Throwable) {
+                    // Logging must not replace the original response.
+                }
+                $message = 'تعذر إلغاء الحجز. تحقق من حالة الحجز أو تواصل مع الدعم.';
+            }
+
             return redirect()->route('customer.bookings.show', $booking)
-                ->withErrors(['cancellation' => 'تعذر إلغاء الحجز. تحقق من حالة الحجز وحاول مجددًا.']);
+                ->withErrors(['cancellation' => $message]);
         }
     }
 

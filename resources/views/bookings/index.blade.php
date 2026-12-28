@@ -92,12 +92,16 @@
                                     @if (! $booking->can_start_checkout)
                                         <x-customer-booking-status :booking="$booking" :reason="$booking->checkout_unavailable_reason" class="align-self-center" />
                                     @endif
-                                    @if (! in_array($booking->status->value, ['pending_staff_approval', 'rejected', 'cancelled', 'expired'], true))
+                                    @if ($booking->status === \App\Enums\BookingStatus::PendingStaffApproval)
+                                        <span class="small text-secondary">إلغاء الحجوزات بانتظار موافقة الموظف غير متاح.</span>
+                                    @elseif ($booking->start_time && $booking->start_time->isFuture() && in_array($booking->status, [\App\Enums\BookingStatus::Confirmed, \App\Enums\BookingStatus::PendingPayment, \App\Enums\BookingStatus::PaymentFailed], true))
                                         <form method="POST" action="{{ route('customer.bookings.cancel', $booking->id) }}" class="m-0" onsubmit="return confirm('تأكيد طلب إلغاء الحجز؟')">
                                             @csrf
                                             <input type="hidden" name="idempotency_key" value="{{ $booking->cancellation_request_key }}">
                                             <button type="submit" class="btn btn-outline-danger">إلغاء الحجز</button>
                                         </form>
+                                    @elseif ($booking->status === \App\Enums\BookingStatus::Confirmed && $booking->start_time && ! $booking->start_time->isFuture())
+                                        <span class="small text-secondary">لا يمكن إلغاء الحجز بعد بدء الموعد.</span>
                                     @endif
                                 </div>
                             </div>
