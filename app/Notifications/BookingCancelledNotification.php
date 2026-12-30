@@ -2,14 +2,15 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
-class BookingCancelledNotification extends Notification
+class BookingCancelledNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
 
     /**
      * Create a new notification instance.
@@ -30,6 +31,7 @@ class BookingCancelledNotification extends Notification
             'title' => 'Booking Cancelled',
             'message' => 'Your booking has been cancelled.',
             'booking_id' => $this->booking->id,
+            'status' => 'cancelled',
         ];
     }
 

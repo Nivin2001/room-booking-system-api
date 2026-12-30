@@ -4,6 +4,7 @@ namespace App\Events;
 
 use App\Models\Booking;
 use App\Models\Payment;
+use App\Models\RefundOperation;
 use Illuminate\Broadcasting\Channel;
 use Illuminate\Broadcasting\InteractsWithSockets;
 use Illuminate\Broadcasting\PresenceChannel;
@@ -22,7 +23,8 @@ class RefundCompleted
      */
   public function __construct(
         public Payment $payment,
-        public Booking $booking
+        public Booking $booking,
+        public ?RefundOperation $refundOperation = null,
     ) {}
 
     /**

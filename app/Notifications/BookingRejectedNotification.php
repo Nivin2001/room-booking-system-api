@@ -2,6 +2,7 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -9,7 +10,7 @@ use Illuminate\Notifications\Notification;
 
 class BookingRejectedNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
 
     /**
      * Create a new notification instance.
@@ -44,10 +45,14 @@ class BookingRejectedNotification extends Notification implements ShouldQueue
            public function toDatabase($notifiable)
     {
         return [
+            'title' => 'Booking Rejected',
             'message' => 'Your booking has been rejected',
+            'booking_id' => $this->booking->id,
+            'status' => 'rejected',
             'space_id' => $this->booking->space_id,
-            'time' => $this->booking->start_time,
             'time' => $this->booking->end_time,
+            'start_time' => $this->booking->start_time,
+            'end_time' => $this->booking->end_time,
             'reason' => $this->reason,
         ];
     }
@@ -59,12 +64,6 @@ class BookingRejectedNotification extends Notification implements ShouldQueue
      */
   public function toArray($notifiable)
 {
-    return [
-        'booking_id' => $this->booking->id,
-        'title' => 'Booking Rejected',
-        'message' => 'Your booking was rejected.',
-        'status' => 'rejected',
-        'reason' => $this->reason,
-    ];
+    return $this->toDatabase($notifiable);
 }
 }

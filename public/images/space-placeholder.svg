@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480" role="img" aria-label="Space illustration">
+  <defs>
+    <linearGradient id="background" x2="1" y2="1">
+      <stop stop-color="#dce9e3"/>
+      <stop offset="1" stop-color="#edf1ec"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#background)" d="M0 0h800v480H0z"/>
+  <g fill="none" stroke="#648078" stroke-width="8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M260 354h280M292 354V172l108-65 108 65v182M365 354v-87h70v87M326 197h30v31h-30zM385 163h30v31h-30zM444 197h30v31h-30z"/>
+  </g>
+</svg>

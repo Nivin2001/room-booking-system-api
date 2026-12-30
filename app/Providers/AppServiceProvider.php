@@ -4,6 +4,8 @@ namespace App\Providers;
 
 use App\Models\Booking;
 use App\Models\Space;
+use App\Notifications\Channels\StableDatabaseChannel;
+use Illuminate\Notifications\Channels\DatabaseChannel;
 use App\Policies\BookingPolicy;
 use App\Policies\SpacePolicy;
 use Illuminate\Cache\RateLimiting\Limit;
@@ -19,7 +21,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        //
+        $this->app->bind(DatabaseChannel::class, StableDatabaseChannel::class);
     }
 
     /**

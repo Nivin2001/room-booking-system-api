@@ -40,7 +40,10 @@ RUN composer dump-autoload --no-dev --optimize --no-scripts \
 
 # This upstream ECDSA private-key fixture is used only by the dependency's tests.
 # Remove it from the production filesystem copied into the runtime stage.
-RUN rm -f vendor/starkbank/ecdsa/tests/privateKey.pem
+RUN rm -f \
+    vendor/starkbank/ecdsa/tests/privateKey.pem \
+    vendor/starkbank/ecdsa/tests/publicKey.pem \
+    vendor/sendgrid/sendgrid/.env.sample
 
 # Nginx and PHP-FPM share one Render web-service container.
 FROM php-base AS runtime

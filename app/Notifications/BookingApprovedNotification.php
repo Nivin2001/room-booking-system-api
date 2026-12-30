@@ -2,6 +2,7 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -9,7 +10,7 @@ use Illuminate\Notifications\Notification;
 
 class BookingApprovedNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
 
     /**
      * Create a new notification instance.
@@ -38,6 +39,8 @@ class BookingApprovedNotification extends Notification implements ShouldQueue
          public function toDatabase($notifiable)
     {
         return [
+            'title' => 'Booking Approved',
+            'status' => 'confirmed',
             'booking_id' => $this->booking->id,
             'message' => 'Your booking has been approved',
             'space_id' => $this->booking->space_id,

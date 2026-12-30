@@ -33,7 +33,7 @@ class SendRefundCompletedEmail implements ShouldQueue
        $event->booking->user->notify(
         new RefundCompletedNotification(
             $event->booking,
-            $event->payment
+            $event->refundOperation ?? null
         )
     );
     }

@@ -2,14 +2,20 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
-class PaymentSucceededNotification extends Notification
+class PaymentSucceededNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
+
+    public function databaseNotificationKey(): ?string
+    {
+        return 'payment:'.$this->payment->getKey();
+    }
 
     /**
      * Create a new notification instance.
@@ -31,6 +37,7 @@ class PaymentSucceededNotification extends Notification
             'message' => 'Your payment was completed successfully.',
             'booking_id' => $this->booking->id,
             'payment_id' => $this->payment->id,
+            'status' => 'paid',
         ];
     }
 

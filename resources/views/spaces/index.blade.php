@@ -61,7 +61,9 @@
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.2"><path d="M3 21h18M5 21V7l7-4 7 4v14M9 21v-6h6v6M8 9h.01M12 9h.01M16 9h.01"/></svg>
                                 </div>
                                 @if ($mainImage !== '')
-                                    <img src="{{ $mainImage }}" alt="صورة مساحة: {{ filled(trim((string) $space->title)) ? $space->title : 'بدون اسم رقم '.$space->id }}" loading="lazy" onerror="this.remove()">
+                                    <img src="{{ $mainImage }}" data-fallback="{{ asset('images/space-placeholder.svg') }}" alt="صورة مساحة: {{ filled(trim((string) $space->title)) ? $space->title : 'بدون اسم رقم '.$space->id }}" loading="lazy" onerror="this.onerror=null;this.src=this.dataset.fallback">
+                                @else
+                                    <img src="{{ asset('images/space-placeholder.svg') }}" alt="صورة افتراضية للمساحة" loading="lazy" onerror="this.remove()">
                                 @endif
                                 <span class="availability-badge">متاحة</span>
                             </a>

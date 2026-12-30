@@ -440,6 +440,94 @@ class StripeCheckoutWebFlowMySqlTest extends LaravelTestCase
         $this->assertSame('checkout-payment-'.$attempt->payment_id, $attempt->fresh()->active_key);
     }
 
+    public function test_authentication_failure_without_http_status_keeps_one_unresolved_attempt(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        $fake->exceptionToThrow = \Stripe\Exception\AuthenticationException::factory('Synthetic failure');
+        $key = $this->checkoutRequestKey();
+
+        $first = $fake->createCheckoutSession($booking, $key);
+        $this->assertSame('AuthenticationException', $first['attempt']->fresh()->last_error_code);
+        $second = $fake->createCheckoutSession($booking->fresh(), $key);
+
+        $this->assertNull($first['url']);
+        $this->assertNull($second['url']);
+        $this->assertSame(1, $fake->created);
+        $this->assertSame(1, $fake->searched);
+        $this->assertSame(1, $this->attemptsForBooking($booking)->count());
+        $this->assertSame(CheckoutAttemptStatus::Unknown, $first['attempt']->fresh()->status);
+        $this->assertSame('session_not_found_during_reconciliation', $first['attempt']->fresh()->last_error_code);
+    }
+
+    public function test_authentication_failure_with_http_status_is_recorded_as_failed(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        $fake->exceptionToThrow = \Stripe\Exception\AuthenticationException::factory('Synthetic failure', 401);
+
+        $result = $fake->createCheckoutSession($booking, $this->checkoutRequestKey());
+
+        $this->assertNull($result['url']);
+        $this->assertSame(CheckoutAttemptStatus::Failed, $result['attempt']->status);
+        $this->assertNull($result['attempt']->active_key);
+        $this->assertSame(PaymentStatus::Pending, $result['payment']->status);
+        $this->assertSame(BookingStatus::PendingPayment, $booking->fresh()->status);
+    }
+
+    public function test_retrieval_failure_does_not_create_a_second_session(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        $first = $fake->createCheckoutSession($booking, $this->checkoutRequestKey());
+        $this->assertNotNull($first['url']);
+        $fake->retrieveException = new RuntimeException('Synthetic retrieval failure');
+
+        $result = $fake->createCheckoutSession($booking->fresh(), $this->checkoutRequestKey());
+
+        $this->assertNull($result['url']);
+        $this->assertSame(1, $fake->created);
+        $this->assertSame(1, $fake->retrieved);
+        $this->assertSame(1, $this->attemptsForBooking($booking)->count());
+    }
+
+    public function test_search_failure_keeps_the_existing_attempt_unresolved(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        $fake->shouldFail = true;
+        $first = $fake->createCheckoutSession($booking, $this->checkoutRequestKey());
+        $fake->shouldFail = false;
+        $fake->searchException = new RuntimeException('Synthetic search failure');
+
+        $result = $fake->reconcileCheckoutAttempt($booking->fresh());
+
+        $this->assertSame('unresolved', $result['state']);
+        $this->assertSame(CheckoutAttemptStatus::Unknown, $first['attempt']->fresh()->status);
+        $this->assertSame(1, $fake->created);
+        $this->assertSame(1, $fake->searched);
+        $this->assertSame(1, $this->attemptsForBooking($booking)->count());
+    }
+
+    public function test_missing_session_url_does_not_create_a_second_session(): void
+    {
+        [, $booking] = $this->makeBooking();
+        $fake = $this->bindFakeCheckout();
+        $fake->onCreate = static function ($session): void {
+            $session->url = null;
+        };
+        $key = $this->checkoutRequestKey();
+
+        $first = $fake->createCheckoutSession($booking, $key);
+        $second = $fake->createCheckoutSession($booking->fresh(), $key);
+
+        $this->assertNull($first['url']);
+        $this->assertNull($second['url']);
+        $this->assertSame(CheckoutAttemptStatus::Unknown, $first['attempt']->fresh()->status);
+        $this->assertSame(1, $fake->created);
+        $this->assertSame(1, $this->attemptsForBooking($booking)->count());
+    }
+
     public function test_checkout_creation_failure_is_reported_without_leaking_provider_error(): void
     {
         [$customer, $booking] = $this->makeBooking();
@@ -1806,6 +1894,8 @@ class FakeWebStripeCheckoutService extends StripeCheckoutService
     public int $retrieved = 0;
     public bool $shouldFail = false;
     public ?Throwable $exceptionToThrow = null;
+    public ?Throwable $retrieveException = null;
+    public ?Throwable $searchException = null;
     public ?string $successUrl = null;
     public ?string $cancelUrl = null;
     public array $createdSessions = [];
@@ -1821,6 +1911,9 @@ class FakeWebStripeCheckoutService extends StripeCheckoutService
     protected function findSessionsByAttempt(CheckoutAttempt $attempt): array
     {
         $this->searched++;
+        if ($this->searchException !== null) {
+            throw $this->searchException;
+        }
         if ($this->onSearch) {
             $callback = $this->onSearch;
             $this->onSearch = null;
@@ -1882,6 +1975,9 @@ class FakeWebStripeCheckoutService extends StripeCheckoutService
     protected function retrieveSession(string $sessionId): object
     {
         $this->retrieved++;
+        if ($this->retrieveException !== null) {
+            throw $this->retrieveException;
+        }
 
         if ($this->bookingToMakeIneligibleDuringRetrieve) {
             $this->bookingToMakeIneligibleDuringRetrieve->update(['start_time' => now()->subMinute()]);

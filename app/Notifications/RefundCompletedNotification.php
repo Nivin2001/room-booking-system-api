@@ -2,14 +2,21 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
+use App\Models\RefundOperation;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
 use Illuminate\Notifications\Notification;
 
-class RefundCompletedNotification extends Notification
+class RefundCompletedNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
+
+    public function databaseNotificationKey(): ?string
+    {
+        return $this->refund instanceof RefundOperation ? 'refund:'.$this->refund->getKey() : null;
+    }
 
     /**
      * Create a new notification instance.
@@ -30,7 +37,8 @@ class RefundCompletedNotification extends Notification
             'title' => 'Refund Completed',
             'message' => 'Your refund has been completed successfully.',
             'booking_id' => $this->booking->id,
-            'refund_id' => $this->refund->id,
+            'status' => 'succeeded',
+            'refund_id' => $this->refund instanceof RefundOperation ? $this->refund->id : null,
         ];
     }
 

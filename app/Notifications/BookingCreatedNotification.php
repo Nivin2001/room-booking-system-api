@@ -2,6 +2,7 @@
 
 namespace App\Notifications;
 
+use App\Notifications\Concerns\HasStableDatabaseNotificationKey;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Notifications\Messages\MailMessage;
@@ -9,7 +10,7 @@ use Illuminate\Notifications\Notification;
 
 class  BookingCreatedNotification extends Notification implements ShouldQueue
 {
-    use Queueable;
+    use Queueable, HasStableDatabaseNotificationKey;
 
         protected $booking;
     /**
@@ -46,9 +47,14 @@ class  BookingCreatedNotification extends Notification implements ShouldQueue
        public function toDatabase($notifiable)
     {
         return [
-            'message' => 'Your booking has been created in db',
+            'title' => 'Booking Created',
+            'message' => 'Your booking has been created.',
+            'booking_id' => $this->booking->id,
+            'status' => $this->booking->status?->value,
             'space_id' => $this->booking->space_id,
-            'time' => $this->booking->start_time
+            'time' => $this->booking->start_time,
+            'start_time' => $this->booking->start_time,
+            'end_time' => $this->booking->end_time,
         ];
     }
 
@@ -60,8 +66,6 @@ class  BookingCreatedNotification extends Notification implements ShouldQueue
      */
     public function toArray(object $notifiable): array
     {
-        return [
-            //
-        ];
+        return $this->toDatabase($notifiable);
     }
 }

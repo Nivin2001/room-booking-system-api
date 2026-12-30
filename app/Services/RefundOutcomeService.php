@@ -9,6 +9,7 @@ use App\Enums\RefundOperationSource;
 use App\Enums\RefundOperationStatus;
 use App\Events\BookingRejected;
 use App\Events\RefundCompleted;
+use App\Events\RefundFailed;
 use App\Models\Booking;
 use App\Models\Payment;
 use App\Models\PaymentTransaction;
@@ -132,6 +133,12 @@ class RefundOutcomeService
                 providerChecked: true,
             );
 
+            if (in_array($status, [RefundOperationStatus::Failed, RefundOperationStatus::Canceled], true)
+                && $previousStatus !== $status->value
+                && $operation->status === $status) {
+                DB::afterCommit(fn () => event(new RefundFailed($booking->fresh(), $operation->fresh())));
+            }
+
             if ($status === RefundOperationStatus::Succeeded) {
                 if ($payment->status !== PaymentStatus::Paid && $payment->status !== PaymentStatus::Refunded) {
                     throw new \DomainException('Payment state changed before the confirmed refund could be recorded.');
@@ -180,14 +187,14 @@ class RefundOutcomeService
                     }
                 }
 
-                if ($previousStatus !== RefundOperationStatus::Succeeded->value
-                    && in_array($evidence, [RefundOperationEvidence::Webhook, RefundOperationEvidence::Reconciliation], true)) {
-                    DB::afterCommit(function () use ($operation, $payment, $booking, $rejectionReason) {
+                if ($previousStatus !== RefundOperationStatus::Succeeded->value) {
+                    DB::afterCommit(function () use ($operation, $payment, $booking, $rejectionReason, $evidence) {
                         $payment = $payment->fresh();
                         $booking = $booking->fresh();
-                        event(new RefundCompleted($payment, $booking));
+                        event(new RefundCompleted($payment, $booking, $operation->fresh()));
 
-                        if ($operation->source === RefundOperationSource::StaffReject) {
+                        if ($operation->source === RefundOperationSource::StaffReject
+                            && in_array($evidence, [RefundOperationEvidence::Webhook, RefundOperationEvidence::Reconciliation], true)) {
                             event(new BookingRejected(
                                 $booking,
                                 blank($rejectionReason) ? null : trim($rejectionReason),

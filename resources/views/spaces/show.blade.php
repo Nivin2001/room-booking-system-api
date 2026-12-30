@@ -21,7 +21,9 @@
                     </div>
                 </div>
                 @if ($mainImage !== '')
-                    <img src="{{ $mainImage }}" alt="صورة مساحة: {{ filled(trim((string) $space->title)) ? $space->title : 'مساحة #'.$space->id }}" onerror="this.style.display='none'">
+                    <img src="{{ $mainImage }}" data-fallback="{{ asset('images/space-placeholder.svg') }}" alt="صورة مساحة: {{ filled(trim((string) $space->title)) ? $space->title : 'مساحة #'.$space->id }}" onerror="this.onerror=null;this.src=this.dataset.fallback">
+                @else
+                    <img src="{{ asset('images/space-placeholder.svg') }}" alt="صورة افتراضية للمساحة" onerror="this.style.display='none'">
                 @endif
             </div>
             @if ($space->description)
