@@ -10,6 +10,179 @@
           integrity="sha384-CfCrinSRH2IR6a4e6fy2q6ioOX7O6Mtm1L9vRvFZ1trBncWmMePhzvafv7oIcWiW"
           crossorigin="anonymous">
     @vite(['resources/css/app.css', 'resources/js/app.js'])
+    <style>
+    .notification-menu {
+        position: relative;
+    }
+
+    .notification-trigger {
+        width: 42px;
+        height: 42px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+        border: 1px solid #dee2e6;
+        border-radius: 50%;
+        background: #fff;
+        color: #344054;
+        cursor: pointer;
+        list-style: none;
+        font-size: 19px;
+    }
+
+    .notification-trigger::-webkit-details-marker {
+        display: none;
+    }
+
+    .notification-trigger:hover,
+    .notification-menu[open] .notification-trigger {
+        background: #f8f9fa;
+        border-color: #adb5bd;
+    }
+
+    .notification-count {
+        position: absolute;
+        top: -5px;
+        left: -5px;
+        min-width: 19px;
+        height: 19px;
+        padding: 0 5px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 20px;
+        background: #dc3545;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        border: 2px solid #fff;
+    }
+
+   .notification-dropdown {
+    position: absolute;
+    top: calc(100% + 12px);
+    left: 0;
+    z-index: 1050;
+    width: 350px;
+    max-width: calc(100vw - 32px);
+    max-height: min(480px, 70vh);
+    overflow-y: auto;
+    overflow-x: hidden;
+    background: #fff;
+    border: 1px solid #e9ecef;
+    border-radius: 14px;
+    box-shadow: 0 12px 35px rgba(16, 24, 40, .13);
+}
+
+    .notification-dropdown-header,
+    .notification-dropdown-footer {
+        padding: 14px 16px;
+        background: #fff;
+    }
+
+    .notification-dropdown-header {
+        border-bottom: 1px solid #f0f1f3;
+    }
+
+    .notification-dropdown-footer {
+        border-top: 1px solid #f0f1f3;
+        text-align: center;
+    }
+
+    .notification-item {
+        display: flex;
+        gap: 11px;
+        padding: 13px 16px;
+        color: inherit;
+        text-decoration: none;
+        border-bottom: 1px solid #f3f4f6;
+        transition: background .15s ease;
+    }
+
+    .notification-item:hover {
+        background: #f8f9fa;
+    }
+
+    .notification-item.unread {
+        background: #f2f7ff;
+    }
+
+    .notification-item.unread:hover {
+        background: #eaf2ff;
+    }
+
+    .notification-indicator {
+        flex: 0 0 8px;
+        width: 8px;
+        height: 8px;
+        margin-top: 7px;
+        border-radius: 50%;
+        background: #0d6efd;
+    }
+
+    .notification-item.read .notification-indicator {
+        background: #d0d5dd;
+    }
+
+    .notification-item-content {
+        min-width: 0;
+        flex: 1;
+    }
+
+    .notification-item-title {
+        display: block;
+        font-size: 13px;
+        font-weight: 700;
+        margin-bottom: 4px;
+    }
+
+    .notification-item-message {
+        display: block;
+        color: #667085;
+        font-size: 12px;
+        line-height: 1.6;
+        overflow-wrap: anywhere;
+    }
+
+    .notification-item-time {
+        display: block;
+        color: #98a2b3;
+        font-size: 11px;
+        margin-top: 6px;
+    }
+
+    .notification-empty {
+        padding: 28px 16px;
+        text-align: center;
+        color: #667085;
+        font-size: 13px;
+    }
+
+    .notification-menu[open] .notification-dropdown {
+        display: block;
+    }
+
+    @media (max-width: 991.98px) {
+        .notification-menu {
+            width: 100%;
+        }
+
+        .notification-trigger {
+            width: 100%;
+            height: 42px;
+            border-radius: 10px;
+        }
+
+        .notification-dropdown {
+            position: static;
+            width: 100%;
+            max-width: 100%;
+            margin-top: 8px;
+            box-shadow: none;
+        }
+    }
+</style>
     @stack('head')
 </head>
 <body>
@@ -21,6 +194,76 @@
             </a>
             <div class="nav-actions">
                 <a class="btn btn-light btn-sm px-3" href="{{ route('spaces.index') }}">استكشف المساحات</a>
+   @auth('web')
+    <details class="notification-menu">
+        <summary class="notification-trigger" aria-label="الإشعارات">
+            <svg
+    width="21"
+    height="21"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+>
+    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/>
+    <path d="M10 21h4"/>
+</svg>
+
+            @if (($navUnreadNotificationsCount ?? 0) > 0)
+                <span class="notification-count">
+                    {{ $navUnreadNotificationsCount > 99 ? '99+' : $navUnreadNotificationsCount }}
+                </span>
+            @endif
+        </summary>
+
+        <div class="notification-dropdown">
+            <div class="notification-dropdown-header d-flex justify-content-between align-items-center">
+                <strong>الإشعارات</strong>
+
+                @if (($navUnreadNotificationsCount ?? 0) > 0)
+                    <span class="badge bg-primary rounded-pill">
+                        {{ $navUnreadNotificationsCount }} غير مقروء
+                    </span>
+                @endif
+            </div>
+
+            @forelse (($navNotifications ?? collect()) as $notification)
+                <a href="{{ route('notifications.open', $notification->id) }}"
+                   class="notification-item {{ $notification->read_at ? 'read' : 'unread' }}">
+                    <span class="notification-indicator"></span>
+
+                    <span class="notification-item-content">
+                        <span class="notification-item-title">
+                            {{ $notification->data['title'] ?? 'إشعار جديد' }}
+                        </span>
+
+                        <span class="notification-item-message">
+                            {{ $notification->data['message'] ?? 'لديك تحديث جديد.' }}
+                        </span>
+
+                        <span class="notification-item-time">
+                         {{ $notification->created_at?->timezone(config('app.timezone'))->locale('ar')->diffForHumans() }}
+                        </span>
+                    </span>
+                </a>
+            @empty
+                <div class="notification-empty">
+                    لا توجد إشعارات حتى الآن.
+                </div>
+            @endforelse
+
+            <div class="notification-dropdown-footer">
+                <a href="{{ route('notifications.index') }}"
+                   class="text-decoration-none small fw-semibold">
+                    عرض جميع الإشعارات
+                </a>
+            </div>
+        </div>
+    </details>
+@endauth
                 @auth('web')
                     @if (auth('web')->user()->role === 'customer')
                     <a class="btn btn-outline-secondary btn-sm px-3" href="{{ route('customer.bookings.index') }}">حجوزاتي</a>
@@ -50,6 +293,77 @@
                 </summary>
                 <div class="mobile-menu-panel">
                     <a class="btn btn-light" href="{{ route('spaces.index') }}">استكشف المساحات</a>
+@auth('web')
+    <details class="notification-menu">
+        <summary class="notification-trigger" aria-label="الإشعارات">
+           <svg
+    width="21"
+    height="21"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+>
+    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/>
+    <path d="M10 21h4"/>
+</svg>
+
+            @if (($navUnreadNotificationsCount ?? 0) > 0)
+                <span class="notification-count">
+                    {{ $navUnreadNotificationsCount > 99 ? '99+' : $navUnreadNotificationsCount }}
+                </span>
+            @endif
+        </summary>
+
+        <div class="notification-dropdown">
+            <div class="notification-dropdown-header d-flex justify-content-between align-items-center">
+                <strong>الإشعارات</strong>
+
+                @if (($navUnreadNotificationsCount ?? 0) > 0)
+                    <span class="badge bg-primary rounded-pill">
+                        {{ $navUnreadNotificationsCount }} غير مقروء
+                    </span>
+                @endif
+            </div>
+
+            @forelse (($navNotifications ?? collect()) as $notification)
+                <a href="{{ route('notifications.open', $notification->id) }}"
+                   class="notification-item {{ $notification->read_at ? 'read' : 'unread' }}">
+
+                    <span class="notification-indicator"></span>
+
+                    <span class="notification-item-content">
+                        <span class="notification-item-title">
+                            {{ $notification->data['title'] ?? 'إشعار جديد' }}
+                        </span>
+
+                        <span class="notification-item-message">
+                            {{ $notification->data['message'] ?? 'لديك تحديث جديد بخصوص حسابك أو حجزك.' }}
+                        </span>
+
+                        <span class="notification-item-time">
+                            {{ $notification->created_at->diffForHumans() }}
+                        </span>
+                    </span>
+                </a>
+            @empty
+                <div class="notification-empty">
+                    لا توجد إشعارات حتى الآن.
+                </div>
+            @endforelse
+
+            <div class="notification-dropdown-footer">
+                <a href="{{ route('notifications.index') }}"
+                   class="text-decoration-none small fw-semibold">
+                    عرض جميع الإشعارات
+                </a>
+            </div>
+        </div>
+    </details>
+@endauth
                     @auth('web')
                         @if (auth('web')->user()->role === 'customer')
                             <a class="btn btn-outline-secondary" href="{{ route('customer.bookings.index') }}">حجوزاتي</a>

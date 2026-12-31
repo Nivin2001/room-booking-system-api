@@ -13,6 +13,9 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\View;
+
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -33,6 +36,23 @@ class AppServiceProvider extends ServiceProvider
 
     Gate::policy(Space::class, SpacePolicy::class);
     Gate::policy(Booking::class, BookingPolicy::class);
+
+View::composer('layouts.public', function ($view): void {
+    $user = Auth::guard('web')->user();
+
+    $notifications = $user
+        ? $user->notifications()->latest()->limit(5)->get()
+        : collect();
+
+    $unreadCount = $user
+        ? $user->unreadNotifications()->count()
+        : 0;
+
+    $view->with([
+        'navNotifications' => $notifications,
+        'navUnreadNotificationsCount' => $unreadCount,
+    ]);
+});
 
         RateLimiter::for('api-login', function (Request $request): array {
             $email = $request->input('email');

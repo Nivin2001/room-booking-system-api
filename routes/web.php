@@ -11,6 +11,7 @@ use App\Http\Controllers\Web\StaffBookingPageController;
 use App\Http\Controllers\Web\AdminDashboardPageController;
 use App\Http\Middleware\WebAuthRateLimit;
 use App\Http\Controllers\Web\DemoSessionController;
+use App\Http\Controllers\Web\NotificationController;
 
 Route::get('/', [SpacePageController::class, 'index'])->name('spaces.index');
 Route::get('/spaces/{space}', [SpacePageController::class, 'show'])->name('spaces.show');
@@ -38,6 +39,20 @@ Route::middleware(['auth:web', 'auth.session', 'demo:identity', 'role:customer']
     Route::post('/email/verification-notification', [EmailVerificationController::class, 'resend'])
         ->middleware(['throttle:verification-resend', 'demo:verification-resend'])
         ->name('verification.send');
+});
+
+       Route::middleware(['auth:web', 'auth.session', 'demo:identity'])->group(function () {
+    Route::get('/notifications', [NotificationController::class, 'index'])
+        ->name('notifications.index');
+
+    Route::get('/notifications/{notification}/open', [NotificationController::class, 'open'])
+        ->name('notifications.open');
+
+    Route::post('/notifications/{notification}/read', [NotificationController::class, 'markAsRead'])
+        ->name('notifications.read');
+
+    Route::post('/notifications/read-all', [NotificationController::class, 'markAllAsRead'])
+        ->name('notifications.read-all');
 });
 
 Route::middleware(['auth:web', 'auth.session'])->group(function () {
