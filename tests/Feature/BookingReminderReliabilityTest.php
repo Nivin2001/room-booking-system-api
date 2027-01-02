@@ -128,6 +128,24 @@ class BookingReminderReliabilityTest extends TestCase
             'currency' => 'USD',
             'status' => BookingStatus::Confirmed,
             'reminder_sent' => false,
-        ]);
+
+          ]);
+    }
+
+    public function test_reminder_job_does_not_notify_when_booking_is_not_confirmed(): void
+    {
+        $booking = $this->confirmedBooking(now()->addHour());
+
+        $booking->forceFill([
+            'status' => BookingStatus::Cancelled,
+        ])->save();
+
+        Notification::fake();
+
+        $job = new SendBookingReminderJob((int) $booking->id);
+        $job->handle();
+
+        Notification::assertNothingSent();
+        $this->assertFalse((bool) $booking->fresh()->reminder_sent);
     }
 }

@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Enums\BookingStatus;
 use App\Models\Booking;
 use App\Notifications\BookingReminderNotification;
 use Illuminate\Bus\Queueable;
@@ -22,7 +23,7 @@ class SendBookingReminderJob implements ShouldQueue, ShouldBeUnique
 
     public function __construct(public readonly int $bookingId) {}
 
-    public function uniqueId(): string
+       public function uniqueId(): string
     {
         return 'booking-reminder:'.$this->bookingId;
     }
@@ -35,7 +36,12 @@ class SendBookingReminderJob implements ShouldQueue, ShouldBeUnique
                 ->lockForUpdate()
                 ->find($this->bookingId);
 
-            if (! $booking || ! $booking->user || (bool) $booking->reminder_sent) {
+                       if (
+                ! $booking ||
+                ! $booking->user ||
+                (bool) $booking->reminder_sent ||
+                $booking->status !== BookingStatus::Confirmed
+            ) {
                 return;
             }
 
